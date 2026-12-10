@@ -724,6 +724,19 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
             uint16_t dy = (uint16_t)MAX(0.0, dirty.origin.y);
             uint16_t dw = (uint16_t)MIN((double)fw, dirty.size.width);
             uint16_t dh = (uint16_t)MIN((double)fh, dirty.size.height);
+            /* A client without H.264 gets the pixels themselves, encoded in
+             * software by the peer (RemoteFX progressive). */
+            if (fp && rdp_peer_gfx_wants_raw(fp)) {
+                if (IOSurfaceGetWidth(surface) != fw || IOSurfaceGetHeight(surface) != fh ||
+                    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess)
+                    return;
+                rdp_peer_send_raw_frame(fp, epoch, idx,
+                                        (const uint8_t *)IOSurfaceGetBaseAddress(surface),
+                                        (uint32_t)IOSurfaceGetBytesPerRow(surface),
+                                        fw, fh, dx, dy, dw, dh);
+                IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+                return;
+            }
             [wenc encodeFrame:surface dirtyX:dx dirtyY:dy dirtyW:dw dirtyH:dh];
         };
         if (![p.capture startWithWidth:fw height:fh])

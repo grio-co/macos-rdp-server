@@ -101,8 +101,15 @@ static BOOL w_netchar(rdpAutoDetect *ad, RDP_TRANSPORT_TYPE transport, UINT16 se
     }
     return o_netchar ? o_netchar(ad, transport, seq, r) : TRUE;
 }
+/* --no-h264: connect as a client that cannot decode H.264; every frame must then
+ * arrive in another codec, and decode. */
+static bool g_noH264;
+static uint64_t g_avcCmds, g_progCmds, g_cmdErrors;
 static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {
     g_cmds++;
+    if (p->codecId == RDPGFX_CODECID_AVC420 || p->codecId == RDPGFX_CODECID_AVC444 ||
+        p->codecId == RDPGFX_CODECID_AVC444v2) g_avcCmds++;
+    if (p->codecId == RDPGFX_CODECID_CAPROGRESSIVE) g_progCmds++;
     if (g_stallMs && g_cmds == 30) {
         printf("  stall: no acks for %u ms\n", g_stallMs);
         fflush(stdout);
@@ -110,7 +117,9 @@ static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {
     } else if (g_slowMs) {
         Sleep(g_slowMs);
     }
-    return o_cmd(c, p);
+    UINT rc = o_cmd(c, p);
+    if (rc != CHANNEL_RC_OK) g_cmdErrors++;
+    return rc;
 }
 static UINT w_caps(DispClientContext *d, UINT32 maxMon, UINT32 a, UINT32 b) {
     (void)d;
@@ -193,6 +202,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--quick") == 0) g_quick = true;
         else if (strcmp(argv[i], "--expect-netchar") == 0) g_expectNetchar = true;
         else if (strcmp(argv[i], "--expect-heartbeat") == 0) g_expectHeartbeat = true;
+        else if (strcmp(argv[i], "--no-h264") == 0) g_noH264 = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
     }
     if (sep < 0) { fprintf(stderr, "usage: %s [--expect-monitors N] [--hold-ms N [--hold-until FILE]] -- <client args>\n", argv[0]); return 2; }
@@ -211,7 +221,12 @@ int main(int argc, char **argv) {
         return fail("client arguments");
     rdpSettings *s = ctx->settings;
     freerdp_settings_set_bool(s, FreeRDP_SupportGraphicsPipeline, TRUE);
-    freerdp_settings_set_bool(s, FreeRDP_GfxH264, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_GfxH264, g_noH264 ? FALSE : TRUE);
+    if (g_noH264) {
+        freerdp_settings_set_bool(s, FreeRDP_GfxAVC444, FALSE);
+        freerdp_settings_set_bool(s, FreeRDP_GfxAVC444v2, FALSE);
+        freerdp_settings_set_bool(s, FreeRDP_GfxProgressive, TRUE);
+    }
     freerdp_settings_set_bool(s, FreeRDP_SupportDisplayControl, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_DynamicResolutionUpdate, TRUE);
 
@@ -279,6 +294,35 @@ int main(int argc, char **argv) {
         }
     }
     if (step < 4 && rc == 0) rc = fail("disconnected early");
+    if (rc == 0 && g_noH264) {
+        printf("  codecs: %llu progressive, %llu H.264, %llu decode error(s)\n",
+               (unsigned long long)g_progCmds, (unsigned long long)g_avcCmds,
+               (unsigned long long)g_cmdErrors);
+        if (g_avcCmds) rc = fail("H.264 frames sent to a client without H.264");
+        else if (!g_progCmds) rc = fail("no progressive frames");
+        else if (g_cmdErrors) rc = fail("frames that did not decode");
+        /* Decoding without an error is not yet a picture: a desktop is neither
+         * one flat colour nor black. Sample the client's framebuffer. */
+        rdpGdi *gdi = ctx->gdi;
+        if (rc == 0 && gdi && gdi->primary_buffer && gdi->width > 0 && gdi->height > 0) {
+            uint64_t lit = 0, total = 0;
+            uint32_t first = 0;
+            bool varied = false;
+            for (INT32 y = 0; y < gdi->height; y += 8) {
+                const uint32_t *row = (const uint32_t *)(gdi->primary_buffer + (size_t)y * gdi->stride);
+                for (INT32 x = 0; x < gdi->width; x += 8) {
+                    uint32_t px = row[x] & 0x00FFFFFFu;
+                    if (total++ == 0) first = px;
+                    else if (px != first) varied = true;
+                    if (px) lit++;
+                }
+            }
+            printf("  picture: %ux%u, %llu%% of sampled pixels lit, %s\n", (unsigned)gdi->width,
+                   (unsigned)gdi->height, (unsigned long long)(total ? lit * 100 / total : 0),
+                   varied ? "varied" : "one flat colour");
+            if (!varied || lit == 0) rc = fail("decoded picture is blank");
+        }
+    }
     if (rc == 0 && g_expectHeartbeat && g_heartbeats < 3)
         rc = fail("fewer than 3 heartbeats from server");
     if (rc == 0 && g_expectNetchar && g_netchars == 0)

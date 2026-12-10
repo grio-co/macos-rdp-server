@@ -13,6 +13,8 @@
 #include <freerdp/server/rdpsnd.h>
 #include <freerdp/server/server-common.h>
 #include <freerdp/channels/rdpgfx.h>
+#include <freerdp/codec/progressive.h>
+#include <freerdp/codec/region.h>
 #include <freerdp/channels/wtsvc.h>
 #include <freerdp/channels/drdynvc.h>
 #include <freerdp/session.h>
@@ -328,6 +330,7 @@ static BOOL context_new(freerdp_peer *peer, rdpContext *ctx) {
     pthread_mutexattr_init(&mattr);
     pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&c->xportLock, &mattr);
+    pthread_mutex_init(&c->encLock, NULL);
     rdp_fc_init(&c->fc);
     {
         const char *w = getenv("RDP_GFX_MAX_INFLIGHT");
@@ -383,6 +386,9 @@ static void context_free(freerdp_peer *peer, rdpContext *ctx) {
     }
     if (c->vcm)    { WTSCloseServer(c->vcm);                 c->vcm    = NULL; }
     rdp_fc_destroy(&c->fc);
+    for (int i = 0; i < RDP_MAX_MONITORS; i++)
+        if (c->prog[i]) { progressive_context_free((PROGRESSIVE_CONTEXT *)c->prog[i]); c->prog[i] = NULL; }
+    pthread_mutex_destroy(&c->encLock);
     pthread_mutex_destroy(&c->xportLock);
     rdp_debug("peer context freed");
 }
@@ -505,8 +511,9 @@ static void gfx_rebuild_surfaces_locked(RDPPeerContext *ctx) {
     if (ctx->callbacks.onKeyframeRequest)
         ctx->callbacks.onKeyframeRequest(ctx->callbacks.userdata, -1);
     ctx->gfxOutputReady = true;
-    rdp_info("GFX output ready: %ux%u desktop, %u monitor(s), AVC420%s",
+    rdp_info("GFX output ready: %ux%u desktop, %u monitor(s), %s%s",
              l->desktopWidth, l->desktopHeight, l->count,
+             ctx->gfxSoftware ? "RemoteFX progressive" : "AVC420",
              ctx->legacyGfx ? " (legacy: no ResetGraphics)" : "");
 }
 
@@ -571,6 +578,22 @@ static UINT gfx_caps_advertise(RdpgfxServerContext *gfx,
 
     UINT rc = gfx->CapsConfirm(gfx, &confirm);
     if (rc != CHANNEL_RC_OK) { rdp_error("CapsConfirm failed: %u", rc); return rc; }
+
+    /* Can this client decode AVC420? 8.0 never; 8.1 only with the AVC420 flag;
+     * 10.x unless it set AVC_DISABLED (no decoder: FreeRDP built without H.264,
+     * hardware decode turned off by policy). Without it, H.264 frames are a
+     * black screen, so those clients get RemoteFX progressive instead. */
+    bool avc = false;
+    if (capset.version == RDPGFX_CAPVERSION_81)
+        avc = (capset.flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED) != 0;
+    else if (capset.version >= RDPGFX_CAPVERSION_10)
+        avc = (capset.flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0;
+    const char *force = getenv("RDP_GFX_CODEC");
+    bool forced = force && strcmp(force, "progressive") == 0;
+    ctx->gfxSoftware = !avc || forced;
+    if (ctx->gfxSoftware)
+        rdp_info("GFX: %s — sending RemoteFX progressive (software encoding)",
+                 forced ? "RDP_GFX_CODEC=progressive" : "the client cannot decode H.264");
 
     ctx->gfxReady = true;
     if (ctx->layoutSet)
@@ -1796,6 +1819,128 @@ bool rdp_peer_take_pending_layout(freerdp_peer *peer, RDPMonitorLayout *out,
     }
     pthread_mutex_unlock(&ctx->xportLock);
     return got;
+}
+
+bool rdp_peer_gfx_wants_raw(freerdp_peer *peer) {
+    if (!peer || !peer->context) return false;
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    pthread_mutex_lock(&ctx->xportLock);
+    bool raw = ctx->gfxReady && ctx->gfxSoftware;
+    pthread_mutex_unlock(&ctx->xportLock);
+    return raw;
+}
+
+/* Is a frame for (epoch, monitor, size) still wanted? If so *full says whether
+ * the client is owed the whole picture. Caller holds xportLock. */
+static bool raw_frame_wanted_locked(RDPPeerContext *ctx, uint32_t epoch, uint32_t monitorIndex,
+                                    uint32_t width, uint32_t height, bool *full) {
+    if (!ctx->gfx || !ctx->gfxReady || !ctx->gfxSoftware || ctx->surfaceCount == 0) return false;
+    if (epoch != ctx->layoutEpoch || monitorIndex >= ctx->surfaceCount) return false;
+    const RDPMonitor *mon = &ctx->layout.monitors[monitorIndex];
+    if (width != mon->width || height != mon->height) return false;
+    if (ctx->outputSuppressed) return false;
+    if (full) *full = !ctx->surfaceKeyframeSent[monitorIndex];
+    return true;
+}
+
+bool rdp_peer_send_raw_frame(freerdp_peer *peer,
+                             uint32_t epoch, uint32_t monitorIndex,
+                             const uint8_t *bgra, uint32_t stride,
+                             uint32_t width, uint32_t height,
+                             uint16_t dirtyX, uint16_t dirtyY,
+                             uint16_t dirtyW, uint16_t dirtyH) {
+    if (!peer || !bgra || monitorIndex >= RDP_MAX_MONITORS) return false;
+    if (width == 0 || height == 0 || width > UINT16_MAX || height > UINT16_MAX ||
+        stride < width * 4u)
+        return false;
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+
+    bool full = false;
+    pthread_mutex_lock(&ctx->xportLock);
+    bool wanted = raw_frame_wanted_locked(ctx, epoch, monitorIndex, width, height, &full);
+    pthread_mutex_unlock(&ctx->xportLock);
+    if (!wanted) return true;
+
+    /* What to encode: the dirty rect, or everything. The encoder works in 64px
+     * tiles and re-sends every tile the rect touches. */
+    RECTANGLE_16 rect = { 0, 0, (UINT16)width, (UINT16)height };
+    if (!full && dirtyW != 0 && dirtyH != 0 && dirtyX < width && dirtyY < height) {
+        uint32_t right  = (uint32_t)dirtyX + dirtyW, bottom = (uint32_t)dirtyY + dirtyH;
+        rect.left   = dirtyX;
+        rect.top    = dirtyY;
+        rect.right  = (UINT16)(right  > width  ? width  : right);
+        rect.bottom = (UINT16)(bottom > height ? height : bottom);
+    }
+
+    bool ok = true;
+    pthread_mutex_lock(&ctx->encLock);
+    PROGRESSIVE_CONTEXT *prog = (PROGRESSIVE_CONTEXT *)ctx->prog[monitorIndex];
+    if (prog && ctx->progEpoch[monitorIndex] != epoch) {
+        /* A new layout means a new surface on the client, with no codec state. */
+        progressive_context_free(prog);
+        prog = NULL;
+    }
+    if (!prog) {
+        prog = progressive_context_new(TRUE);
+        ctx->prog[monitorIndex]      = prog;
+        ctx->progEpoch[monitorIndex] = epoch;
+        if (!prog) {
+            rdp_error("progressive encoder could not be created");
+            pthread_mutex_unlock(&ctx->encLock);
+            return false;
+        }
+    }
+
+    REGION16 region;
+    region16_init(&region);
+    region16_union_rect(&region, &region, &rect);
+    BYTE *out = NULL;
+    UINT32 outLen = 0;
+    int erc = progressive_compress(prog, bgra, stride * height, PIXEL_FORMAT_BGRX32, width, height,
+                                   stride, &region, &out, &outLen);
+    region16_uninit(&region);
+    if (erc < 0) {
+        rdp_error("progressive_compress failed: %d", erc);
+        ok = false;
+    } else if (erc > 0 && out && outLen > 0) {
+        pthread_mutex_lock(&ctx->xportLock);
+        /* The layout may have changed while encoding. */
+        if (raw_frame_wanted_locked(ctx, epoch, monitorIndex, width, height, NULL)) {
+            RDPGFX_SURFACE_COMMAND cmd = {0};
+            cmd.surfaceId = ctx->surfaceIds[monitorIndex];
+            cmd.codecId   = RDPGFX_CODECID_CAPROGRESSIVE;
+            cmd.contextId = ctx->surfaceIds[monitorIndex];
+            cmd.format    = PIXEL_FORMAT_BGRX32;
+            cmd.left      = rect.left;
+            cmd.top       = rect.top;
+            cmd.right     = rect.right;
+            cmd.bottom    = rect.bottom;
+            cmd.width     = (UINT32)(rect.right - rect.left);
+            cmd.height    = (UINT32)(rect.bottom - rect.top);
+            cmd.length    = outLen;
+            cmd.data      = out;
+            uint32_t fid = ++ctx->frameId;
+            RDPGFX_START_FRAME_PDU startFrame = { .frameId = fid };
+            RDPGFX_END_FRAME_PDU   endFrame   = { .frameId = fid };
+            peer_bw_begin_if_due(peer, outLen);
+            UINT rc = ctx->gfx->SurfaceFrameCommand(ctx->gfx, &cmd, &startFrame, &endFrame);
+            if (rc == CHANNEL_RC_OK) {
+                rdp_fc_on_send(&ctx->fc, fid, mono_ms());
+                if (rect.left == 0 && rect.top == 0 && rect.right == width && rect.bottom == height) {
+                    ctx->surfaceKeyframeSent[monitorIndex]      = true;
+                    ctx->surfaceKeyframeRequested[monitorIndex] = false;
+                }
+                rdp_debug("sent progressive frame: monitor %u region=(%u,%u)-(%u,%u) len=%u",
+                          monitorIndex, rect.left, rect.top, rect.right, rect.bottom, outLen);
+            } else {
+                rdp_error("SurfaceFrameCommand (progressive) failed: %u", rc);
+                ok = false;
+            }
+        }
+        pthread_mutex_unlock(&ctx->xportLock);
+    }
+    pthread_mutex_unlock(&ctx->encLock);
+    return ok;
 }
 
 bool rdp_peer_send_h264_frame(freerdp_peer *peer,

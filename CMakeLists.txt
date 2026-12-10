@@ -100,6 +100,7 @@ add_executable(macos-rdp-daemon
     protocol/RDPFlowControl.c
     protocol/RDPReconnect.c
     protocol/RDPNetStats.c
+    protocol/RDPLegacyGfx.c
     protocol/RDPClipboard.c
     protocol/RDPClipboardCodec.c
     protocol/RDPClipboardFiles.c

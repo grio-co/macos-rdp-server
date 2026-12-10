@@ -3,6 +3,7 @@
 #include "protocol/RDPPeer.h"
 #include "protocol/RDPWebDAV.h"
 #include "protocol/RDPDrivePath.h"
+#include "protocol/RDPReconnect.h"
 #include "audio/AudioInput.h"
 
 #include <freerdp/freerdp.h>
@@ -24,6 +25,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <errno.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -285,6 +288,10 @@ static void peer_apply_settings(freerdp_peer *peer) {
     }
     freerdp_settings_set_uint32(s, FreeRDP_ColorDepth,              32);
     freerdp_settings_set_bool(s,   FreeRDP_UnicodeInput,            TRUE);
+    /* General capability set: the server takes auto-reconnect cookies
+     * (rdp_peer_send_reconnect_cookie). The client's answer replaces this. */
+    freerdp_settings_set_bool(s,   FreeRDP_AutoReconnectionPacketSupported,
+                              rdp_reconnect_grace_seconds() > 0);
     freerdp_settings_set_bool(s,   FreeRDP_HasHorizontalWheel,      TRUE);
     freerdp_settings_set_bool(s,   FreeRDP_HasExtendedMouseEvent,   TRUE);
     freerdp_settings_set_bool(s,   FreeRDP_SoundBeepsEnabled,       FALSE);
@@ -1136,6 +1143,71 @@ void rdp_peer_send_logon_info(freerdp_peer *peer) {
     else    rdp_error("logon notification (Save Session Info) could not be sent");
 }
 
+/* A value freerdp never stores in context->disconnectUltimatum (MCS reasons are
+ * 0..4), so a client's Disconnect Provider Ultimatum can be told from none. */
+#define RDP_NO_DISCONNECT_ULTIMATUM (-1)
+/* FreeRDP_SelectedProtocol for Standard RDP Security (MS-RDPBCGR PROTOCOL_RDP;
+ * the constant is not in FreeRDP's public headers). */
+#define RDP_PROTO_LEGACY 0u
+
+bool rdp_peer_send_reconnect_cookie(freerdp_peer *peer, uint32_t logonId,
+                                    const uint8_t random[16]) {
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    rdpSettings *s = peer->context->settings;
+    rdpUpdate *update = peer->context->update;
+    if (!update || !update->SaveSessionInfo || !random) return false;
+    if (!freerdp_settings_get_bool(s, FreeRDP_AutoReconnectionPacketSupported)) {
+        rdp_verbose("reconnect: client does not support auto-reconnect — no cookie sent");
+        return false;
+    }
+    if (freerdp_settings_get_uint32(s, FreeRDP_SelectedProtocol) == RDP_PROTO_LEGACY) {
+        rdp_verbose("reconnect: legacy RDP security — no cookie sent");
+        return false;
+    }
+    logon_info_ex ex = { .haveCookie = TRUE, .LogonId = logonId };
+    memcpy(ex.ArcRandomBits, random, sizeof(ex.ArcRandomBits));
+    pthread_mutex_lock(&ctx->xportLock);
+    BOOL ok = update->SaveSessionInfo(peer->context, INFO_TYPE_LOGON_EXTENDED_INF, &ex);
+    pthread_mutex_unlock(&ctx->xportLock);
+    memset_s(&ex, sizeof(ex), 0, sizeof(ex));
+    if (ok) rdp_verbose("reconnect: cookie sent (logon id %u)", logonId);
+    else    rdp_error("reconnect: cookie (Save Session Info) could not be sent");
+    return ok ? true : false;
+}
+
+bool rdp_peer_get_reconnect_cookie(freerdp_peer *peer, uint32_t *logonId,
+                                   uint8_t verifier[16], uint8_t clientRandom[32]) {
+    if (!peer || !peer->context) return false;
+    rdpSettings *s = peer->context->settings;
+    const ARC_CS_PRIVATE_PACKET *c =
+        (const ARC_CS_PRIVATE_PACKET *)freerdp_settings_get_pointer(
+            s, FreeRDP_ClientAutoReconnectCookie);
+    if (!c || c->cbLen != 28 || c->version != AUTO_RECONNECT_VERSION_1) return false;
+    /* Under legacy RDP security the verifier covers the real client random, and
+     * the cookie itself travels under weak encryption: not accepted. */
+    if (freerdp_settings_get_uint32(s, FreeRDP_SelectedProtocol) == RDP_PROTO_LEGACY) return false;
+    if (logonId) *logonId = c->logonId;
+    if (verifier) memcpy(verifier, c->securityVerifier, 16);
+    if (clientRandom) memset(clientRandom, 0, 32);   /* TLS / NLA: 32 zero bytes */
+    return true;
+}
+
+bool rdp_peer_connection_lost(freerdp_peer *peer) {
+    if (!peer || !peer->context) return false;
+    /* The client sent an MCS Disconnect Provider Ultimatum: a deliberate close. */
+    if (peer->context->disconnectUltimatum != RDP_NO_DISCONNECT_ULTIMATUM) return false;
+    /* Otherwise look at the socket. A client that asked to shut down (Shutdown
+     * Request; FreeRDP answered and ended the loop) is still connected, as is
+     * one FreeRDP dropped over a protocol error: nothing to read, no error. A
+     * lost connection shows end-of-stream or a socket error. */
+    if (peer->sockfd < 0) return true;
+    char b;
+    ssize_t n = recv(peer->sockfd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n > 0) return false;
+    if (n == 0) return true;
+    return !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
+}
+
 /* Read the client's logon credentials from the negotiated peer settings. Valid
  * after peer_activate has run (Activate / onReady). The returned pointers are
  * owned by FreeRDP settings and live as long as the peer; any may be NULL when
@@ -1227,6 +1299,7 @@ freerdp_peer *rdp_peer_create(int fd, const RDPPeerCallbacks *callbacks) {
     peer->PostConnect = peer_post_connect;
     peer->Activate    = peer_activate;
     peer->Logon       = peer_logon;
+    peer->context->disconnectUltimatum = RDP_NO_DISCONNECT_ULTIMATUM;
     /* Handle minimize/restore (Suppress Output) so the window doesn't come back
      * black. SuppressOutput lives on rdpUpdate in 3.x. */
     peer->context->update->SuppressOutput = peer_suppress_output;

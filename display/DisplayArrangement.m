@@ -143,7 +143,11 @@ static BOOL near(int32_t a, int32_t b) { return a - b <= 2 && b - a <= 2; }
         usleep(50000);
     }
     CGDisplayConfigRef cfg = NULL;
-    if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) return;
+    CGError be = CGBeginDisplayConfiguration(&cfg);
+    if (be != kCGErrorSuccess) {
+        rdp_error("cannot restore the display arrangement: CGBeginDisplayConfiguration rc=%d", be);
+        return;
+    }
     uint32_t restored = 0;
     for (uint32_t i = 0; i < _savedCount; i++) {
         if (contains_id(virtualIDs, _saved[i]) || !CGDisplayIsOnline(_saved[i])) continue;
@@ -155,6 +159,8 @@ static BOOL near(int32_t a, int32_t b) { return a - b <= 2 && b - a <= 2; }
     CGError ce = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
     if (restored)
         rdp_info("restored the arrangement of %u physical display(s) (rc=%d)", restored, ce);
+    else
+        rdp_verbose("no physical display to restore (%u saved, rc=%d)", _savedCount, ce);
 }
 
 @end

@@ -319,6 +319,32 @@ uint32_t rdp_peer_max_pointer_dim(freerdp_peer *peer);
 void rdp_peer_send_logon_info(freerdp_peer *peer);
 
 /*
+ * Automatic reconnection (MS-RDPBCGR 5.5). The cookie store and its rules are
+ * in protocol/RDPReconnect.h; these are the wire ends.
+ *
+ * rdp_peer_send_reconnect_cookie — hand the client its ARC_SC_PRIVATE_PACKET
+ *   (Save Session Info, extended logon info). Skipped, returning false, for a
+ *   client that did not announce auto-reconnect support or connected with
+ *   legacy RDP security. Holds xportLock.
+ *
+ * rdp_peer_get_reconnect_cookie — the ARC_CS_PRIVATE_PACKET from this
+ *   connection's Client Info PDU, valid once the peer has activated. Returns
+ *   false if the client sent none (or uses legacy RDP security, where the
+ *   cookie is not accepted and the client logs on with its password).
+ *   clientRandom receives the 32 bytes the verifier is computed over.
+ *
+ * rdp_peer_connection_lost — call after rdp_peer_run_once() returned false:
+ *   true if the connection died under the session (network drop, client
+ *   vanished), false if the client said goodbye first (it closed the window or
+ *   logged off) or the server ended a healthy connection.
+ */
+bool rdp_peer_send_reconnect_cookie(freerdp_peer *peer, uint32_t logonId,
+                                    const uint8_t random[16]);
+bool rdp_peer_get_reconnect_cookie(freerdp_peer *peer, uint32_t *logonId,
+                                   uint8_t verifier[16], uint8_t clientRandom[32]);
+bool rdp_peer_connection_lost(freerdp_peer *peer);
+
+/*
  * RDPDR (drive redirection) channel support.
  *
  * rdp_peer_open_rdpdr  — open the "rdpdr" WTS static virtual channel. Called

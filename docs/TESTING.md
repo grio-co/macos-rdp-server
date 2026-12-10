@@ -123,7 +123,9 @@ Test client: Windows `mstsc` → macOS Tahoe 26 arm64. Release binaries are buil
 |---|------|-------------|----------|--------|
 | 10.1 | Long soak (1–8 h) | Keep session open | No drop, no leak, no crash | ❓ |
 | 10.2 | Rapid reconnect ×20 | Connect/disconnect fast | No crash / port stuck | ❓ |
-| 10.3 | Network blip | Briefly drop Wi-Fi | Recovers or clean fail | ❓ |
+| 10.3 | Network blip | Briefly drop Wi-Fi on the client (under a minute) | mstsc reconnects by itself, no password prompt, windows where they were. Log: `reconnect: connection to … lost — keeping N display(s)`, then `reconnect: cookie accepted` (TLS logons) and `resumes on N kept display(s)` | ❓ needs mstsc (cookie handshake ✅ with the FreeRDP probe) |
+| 10.3a | Client gone for good | Kill the client (or drop its network) and wait past `RDP_RECONNECT_GRACE_SEC` | Log: `releasing the N display(s) kept for '…' (the client did not come back in time)`; the Mac's own displays are back as they were | ❓ |
+| 10.3b | Deliberate disconnect | Close the mstsc window | Displays are removed at once, nothing is kept (log has no `keeping … display(s)` line) | ❓ needs mstsc |
 | 10.4 | Mac sleep/wake | Sleep the Mac, wake, reconnect | Recovers (IOPMAssertion prevents sleep during session) | ❓ |
 | 10.5 | Agent auto-restart | `launchctl kill -TERM gui/501/com.macosrdp.agent.user` | launchd restarts it in 5s | ✅ |
 
@@ -161,6 +163,7 @@ Test client: Windows `mstsc` → macOS Tahoe 26 arm64. Release binaries are buil
 | `RDP_HIDPI` | 1 | `0` forces a 1x (non-Retina) desktop, ignoring `RDP_SCALE` and the client scale |
 | `RDP_SCALE` | unset (follow client) | Desktop scale in percent (>= 100); capped so the desktop stays at least 800x600 points |
 | `RDP_PHYSICAL_DISPLAYS` | aside | While a virtual display is active: `aside` moves physical displays to the right of it, `mirror` mirrors them. Restored on disconnect |
+| `RDP_RECONNECT_GRACE_SEC` | 60 | How long a session whose connection dropped is kept for its client to reconnect (virtual displays stay, reconnect cookie valid). `0` = off: every drop ends the session. Max 3600 |
 | `RDP_NO_TCC_PROMPT` | 0 | `1` does not pop the Screen Recording / Accessibility prompts (headless and test runs) |
 | `RDP_DISPLAY_MODE_HELPER` | the daemon itself | Path of the executable run as `--set-display-mode id w h pw` to change a virtual display's mode (tests) |
 
@@ -184,7 +187,7 @@ Windows host = Remote Desktop Services on Windows 10/11 or Server, with `mstsc` 
 | Drive redirection | RDPDR, client drives appear in the session | Done: RDPDR through a WebDAV bridge; `RDP_RDPDR_ENABLED=0` disables | mstsc Local Resources > Drives |
 | Frame-ack flow control | Server paces frames on client acks | In progress | Watch the verbose log under a throttled link |
 | Adaptive bitrate | Bitrate follows measured bandwidth and RTT | In progress | Throttle the link (Network Link Conditioner) and watch quality |
-| Reconnect | Auto-reconnect after a network blip, session kept | Not implemented: a dropped connection starts a new session | Drop Wi-Fi briefly (section 10.3) |
+| Reconnect | Auto-reconnect after a network blip, session kept | Done: auto-reconnect cookie (no password prompt) and the session's virtual displays are kept for `RDP_RECONNECT_GRACE_SEC` (60 s), so windows stay put; `0` turns it off. The same user connecting again while the old connection is still open resumes the same way | Drop Wi-Fi briefly (section 10.3); `tests/integration/run-display-test.sh` covers the cookie, `--virtual` the kept displays; `run-reconnect-test.sh` covers handover and grace expiry |
 | Idle timeout | Session limits from policy | Done: `RDP_IDLE_TIMEOUT_MIN`, default off | Set it to 1, leave the session idle |
 | Lockout | Account lockout policy | Done: per IP and user, `RDP_LOCKOUT_*` | Five bad passwords, then connect; see [security.md](security.md) |
 | Audit log | Security event log (4624/4625) | Done: `~/Library/Logs/macos-rdp-connections.log` | Connect and disconnect, read the log |
@@ -205,7 +208,9 @@ tests/integration/run-display-test.sh            # serves the main display; noth
 tests/integration/run-display-test.sh --virtual  # real virtual displays; expects 2 monitors
 ```
 
-`--virtual` temporarily moves the physical displays aside and restores them afterwards, so the screen flickers and windows may jump; do not run it while someone is working on the Mac. Variables: `RDP_PROBE_ARGS` adds client options (word-split, e.g. `RDP_PROBE_ARGS=/sec:rdp`), `RDP_TEST_LOG_LEVEL` sets the daemon log level (default `verbose`), `RDP_TEST_BIN` the binary, `RDP_TEST_LOG` the log path.
+`tests/integration/run-reconnect-test.sh [--virtual]` covers the two reconnection paths the display test does not: the same user connecting while the old connection is still open (handover), and, with `--virtual`, a client that never comes back (kept displays released after the grace period, physical displays put back).
+
+`--virtual` temporarily moves the physical displays aside and restores them afterwards, so the screen flickers and windows may jump; do not run it while someone is working on the Mac. Variables: `RDP_PROBE_ARGS` adds client options (word-split, e.g. `RDP_PROBE_ARGS=/sec:rdp`), `RDP_TEST_LOG_LEVEL` sets the daemon log level (default `verbose`), `RDP_TEST_BIN` the binary, `RDP_TEST_LOG` the log path. Build output can live outside the repo: `RDP_TEST_OUT` (unit test binaries, default `build/tests`) and `RDP_PROBE_DIR` (probe and its daemon log, default `build/probe`).
 
 ### Known issues / in progress
 1. **Drive mounting needs hardware test** — WebDAV bridge is built; test by connecting mstsc with Drives enabled.

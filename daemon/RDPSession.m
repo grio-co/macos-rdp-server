@@ -3,6 +3,7 @@
 #import "daemon/Authenticator.h"
 #import "daemon/SecurityPolicy.h"
 #import "protocol/RDPPeer.h"
+#include "protocol/RDPReconnect.h"
 #import "display/VirtualDisplay.h"
 #import "display/DisplayArrangement.h"
 #import "display/ScreenCapture.h"
@@ -13,6 +14,7 @@
 #import "audio/AudioCapture.h"
 #import "audio/AudioRedirect.h"
 #import <os/lock.h>
+#include <stdatomic.h>
 #import <unistd.h>
 #include <freerdp/freerdp.h>
 #define RDP_LOG_COMPONENT "session"
@@ -35,6 +37,30 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
 @property (nonatomic, strong) FrameEncoder   *encoder;
 @end
 @implementation RDPMonitorPipeline
+@end
+
+@implementation RDPParkedDisplays
+- (instancetype)initWithUser:(NSString *)user
+                    displays:(NSArray<VirtualDisplay *> *)displays
+                 arrangement:(DisplayArrangement *)arrangement
+              displayControl:(DisplayControl *)displayControl {
+    if ((self = [super init])) {
+        _user           = [user copy];
+        _displays       = [displays copy];
+        _arrangement    = arrangement;
+        _displayControl = displayControl;
+    }
+    return self;
+}
+- (void)destroy {
+    [_displayControl stop];
+    NSMutableArray<NSNumber *> *virtualIDs = [NSMutableArray array];
+    for (VirtualDisplay *vd in _displays) {
+        if (vd.isVirtual) [virtualIDs addObject:@(vd.displayID)];
+        [vd destroy];
+    }
+    [_arrangement restoreAfterRemoving:virtualIDs];
+}
 @end
 
 /* Hands captured audio to the peer until the session invalidates it. Audio
@@ -79,6 +105,11 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
     dispatch_source_t _rateTimer;      /* adaptive bitrate tick */
     dispatch_queue_t  _rateQueue;
     uint32_t _rateScale;               /* permille of bitrate_for(); session queue */
+    /* Reconnection. Session queue only, except _handover (any thread). */
+    _Atomic bool _handover;            /* ended so the same user's new connection takes over */
+    BOOL _connectionLost;              /* the peer loop ended on a dead connection */
+    BOOL _mediaStarted;                /* displays, capture and input are up */
+    RDPParkedDisplays *_adopted;       /* a dropped session's displays, until startMedia */
 }
 @property (nonatomic, assign) int fd;
 @property (nonatomic, assign) RDPSessionState sessionState;
@@ -103,6 +134,8 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
 /* Per-connection security state: negotiated protocol, auth result, lockout /
  * idle bookkeeping, audit trail (daemon/SecurityPolicy.m). */
 @property (nonatomic, strong) SecurityConnection *sec;
+@property (atomic, copy, readwrite, nullable) NSString *authenticatedUser;
+@property (atomic, assign, readwrite) uint32_t reconnectLogonId;
 @end
 
 @implementation RDPSession
@@ -189,7 +222,9 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
     while (_sessionState != RDPSessionStateDisconnecting &&
            _sessionState != RDPSessionStateDisconnected) {
         if (!rdp_peer_run_once(_peer)) {
-            rdp_verbose("peer loop ended for %s", _address.UTF8String);
+            _connectionLost = rdp_peer_connection_lost(_peer) ? YES : NO;
+            rdp_verbose("peer loop ended for %s (%s)", _address.UTF8String,
+                        _connectionLost ? "connection lost" : "closed by the client");
             break;
         }
         /* Abort if still negotiating past the deadline. */
@@ -342,6 +377,32 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     NSString *pass   = cpass   ? [NSString stringWithUTF8String:cpass]   : nil;
     NSString *domain = cdomain ? [NSString stringWithUTF8String:cdomain] : nil;
 
+    /* Automatic reconnection: a client whose connection dropped presents the
+     * cookie its session was given instead of making the user type the password
+     * again. (An NLA client has already authenticated through CredSSP.) A cookie
+     * that is not accepted is not an error — the password decides. */
+    uint32_t arcId = 0;
+    uint8_t arcVerifier[16], arcRandom[32];
+    id<RDPSessionDelegate> delegate = self.delegate;
+    if (!_sec.authenticated && rdp_reconnect_grace_seconds() > 0 &&
+        rdp_peer_get_reconnect_cookie(_peer, &arcId, arcVerifier, arcRandom) &&
+        [delegate respondsToSelector:@selector(session:userForReconnectLogonId:verifier:clientRandom:)]) {
+        NSString *arcUser = [delegate session:self userForReconnectLogonId:arcId
+                                     verifier:arcVerifier clientRandom:arcRandom];
+        if (arcUser) {
+            rdp_info("reconnect: cookie accepted from %s (logon id %u, user='%s')",
+                     _address.UTF8String, arcId, arcUser.UTF8String);
+            if ([_sec authenticateByReconnectCookieForUser:arcUser]) {
+                [_sec markActive];
+                self.authenticatedUser = _sec.user;
+                return YES;
+            }
+        } else {
+            rdp_info("reconnect: cookie from %s is not valid (expired or already used) — "
+                     "checking the logon credentials instead", _address.UTF8String);
+        }
+    }
+
     /* NLA connections were already verified in the Logon hook (CredSSP delivered
      * the cleartext password; it was re-checked against OpenDirectory there), so
      * the Client Info PDU carries nothing to prompt for. TLS connections are
@@ -354,6 +415,7 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
         return NO;  /* peer loop sees Disconnecting and exits → teardown, no display */
     }
     [_sec markActive];
+    self.authenticatedUser = _sec.user;
     return YES;
 }
 
@@ -385,7 +447,28 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     rdp_info("client layout: %u monitor(s), desktop %ux%u, for %s", layout.count,
              layout.desktopWidth, layout.desktopHeight, _address.UTF8String);
 
-    _arrangement = [[DisplayArrangement alloc] init];   /* remembers physical displays */
+    /* Reconnection: take over the displays a dropped session of this user left
+     * (RDPServer handed them over in claimActiveSession). applyLayout resizes
+     * them in place, so windows stay where they were. Its DisplayArrangement
+     * comes along too: it is the one that knows where the physical displays
+     * were before any session moved them. */
+    RDPParkedDisplays *adopted = _adopted;
+    _adopted = nil;
+    if (adopted) {
+        NSMutableArray<RDPMonitorPipeline *> *seed = [NSMutableArray array];
+        for (VirtualDisplay *vd in adopted.displays) {
+            RDPMonitorPipeline *p = [RDPMonitorPipeline new];
+            p.display = vd;
+            [seed addObject:p];
+        }
+        [self publishPipelines:seed];
+        _arrangement    = adopted.arrangement;
+        _displayControl = adopted.displayControl;
+        rdp_info("reconnect: %s resumes on %lu kept display(s)", _address.UTF8String,
+                 (unsigned long)seed.count);
+    } else {
+        _arrangement = [[DisplayArrangement alloc] init];   /* remembers physical displays */
+    }
     _injector = [[InputInjector alloc] initWithDisplayID:CGMainDisplayID()
                                              sourceWidth:layout.desktopWidth
                                             sourceHeight:layout.desktopHeight];
@@ -399,9 +482,11 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
      * and privacy-dim the BUILT-IN panel (brightness -> 0) so a bystander can't
      * watch the remote session. The session's virtual displays are never dimmed.
      * RDP_SHARED_MODE=1 skips dimming. */
-    _displayControl = [[DisplayControl alloc]
-        initWithVirtualDisplayID:[self primaryDisplayID]];
-    [_displayControl start];
+    if (!_displayControl) {   /* a resumed session keeps the one it adopted */
+        _displayControl = [[DisplayControl alloc]
+            initWithVirtualDisplayID:[self primaryDisplayID]];
+        [_displayControl start];
+    }
 
     __weak typeof(self) weak = self;
     /* Clipboard: the protocol engine lives in the peer; ClipboardSync is the
@@ -448,6 +533,24 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     /* What a Windows host sends after logon. mstsc resizes the session to its
      * window (dynamic resolution, full screen) only after it has this. */
     rdp_peer_send_logon_info(_peer);
+    _mediaStarted = YES;
+
+    /* And the cookie that lets this client come back without a password prompt
+     * if its connection drops (a Windows host sends one after every logon). */
+    id<RDPSessionDelegate> delegate = self.delegate;
+    NSString *arcUser = self.authenticatedUser;
+    if (arcUser.length && rdp_reconnect_grace_seconds() > 0 &&
+        [delegate respondsToSelector:@selector(session:issueReconnectCookieForUser:logonId:random:)]) {
+        uint32_t arcId = 0;
+        uint8_t arcRandom[16];
+        if ([delegate session:self issueReconnectCookieForUser:arcUser
+                      logonId:&arcId random:arcRandom]) {
+            /* Kept even if the client can't take a cookie: teardown revokes by id. */
+            self.reconnectLogonId = arcId;
+            rdp_peer_send_reconnect_cookie(_peer, arcId, arcRandom);
+        }
+        memset_s(arcRandom, sizeof(arcRandom), 0, sizeof(arcRandom));
+    }
 
     /* Advertise a client-side system cursor first so the very first pointer the
      * client gets is valid (and the cursor is smooth, decoupled from the video
@@ -639,6 +742,16 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     _sessionState = RDPSessionStateDisconnecting;
 }
 
+- (void)disconnectForHandover {
+    rdp_info("handing %s's session over to its new connection", _address.UTF8String);
+    atomic_store(&_handover, true);          /* before the state: teardown reads it */
+    _sessionState = RDPSessionStateDisconnecting;
+}
+
+- (void)adoptParkedDisplays:(RDPParkedDisplays *)parked {
+    _adopted = parked;
+}
+
 - (BOOL)waitForTeardown:(NSTimeInterval)timeout {
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW,
                                              (int64_t)(timeout * NSEC_PER_SEC));
@@ -704,14 +817,44 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
         _audio = nil;
     }
     [_clipboard stop];
-    [_displayControl stop];
-    NSMutableArray<NSNumber *> *virtualIDs = [NSMutableArray array];
-    for (RDPMonitorPipeline *p in pipes) {
-        if (p.display.isVirtual) [virtualIDs addObject:@(p.display.displayID)];
-        [p.display destroy];
+
+    /* Reconnection: when the connection was lost (or this user's new connection
+     * is taking over), the client is expected back. Keep the virtual displays,
+     * the arrangement and the keep-awake / dim state for it instead of putting
+     * the Mac back and rebuilding everything seconds later — that is what moves
+     * every window. Ended on purpose (the user closed the client, another user,
+     * idle timeout, server stop): put the Mac back now. */
+    NSString *user = self.authenticatedUser;
+    BOOL reconnectable = _mediaStarted && user.length > 0 &&
+        (_connectionLost || atomic_load(&_handover)) && rdp_reconnect_grace_seconds() > 0;
+    BOOL allVirtual = pipes.count > 0 && _arrangement != nil;
+    for (RDPMonitorPipeline *p in pipes)
+        if (!p.display.isVirtual) allVirtual = NO;
+
+    RDPParkedDisplays *parked = nil;
+    if (reconnectable && allVirtual) {
+        NSMutableArray<VirtualDisplay *> *kept = [NSMutableArray array];
+        for (RDPMonitorPipeline *p in pipes) [kept addObject:p.display];
+        parked = [[RDPParkedDisplays alloc] initWithUser:user displays:kept
+                                             arrangement:_arrangement
+                                          displayControl:_displayControl];
+        rdp_info("reconnect: connection to %s %s — keeping %lu display(s) for it to resume",
+                 _address.UTF8String, _connectionLost ? "lost" : "superseded",
+                 (unsigned long)kept.count);
+    } else {
+        [_displayControl stop];
+        NSMutableArray<NSNumber *> *virtualIDs = [NSMutableArray array];
+        for (RDPMonitorPipeline *p in pipes) {
+            if (p.display.isVirtual) [virtualIDs addObject:@(p.display.displayID)];
+            [p.display destroy];
+        }
+        [_arrangement restoreAfterRemoving:virtualIDs];
     }
     [self publishPipelines:@[]];
-    [_arrangement restoreAfterRemoving:virtualIDs];
+    _displayControl = nil;
+    _arrangement = nil;
+    /* Displays handed to this session that it never got to use. */
+    if (_adopted) { [_adopted destroy]; _adopted = nil; }
 
     if (_peer) {
         /* FreeRDP owns the socket once the peer is initialized (its transport's
@@ -728,6 +871,14 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
 
     _sessionState = RDPSessionStateDisconnected;
     rdp_info("session torn down for %s", _address.UTF8String);
+
+    /* Before the semaphore: a session waiting to take over must find what this
+     * one parked. The server also settles this session's reconnect cookie. */
+    id<RDPSessionDelegate> delegate = self.delegate;
+    if ([delegate respondsToSelector:@selector(session:didEndReconnectable:parked:)])
+        [delegate session:self didEndReconnectable:reconnectable parked:parked];
+    else
+        [parked destroy];
 
     /* Signal anyone waiting on takeover that our display is now released. Done
      * here (on the session queue, after destroy) rather than via the main-queue

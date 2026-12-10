@@ -484,6 +484,7 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 - (NSString *)protocolName { return _proto; }
 - (BOOL)authenticated      { return _authenticated; }
+- (NSString *)user         { return _authenticated ? _user : nil; }
 
 - (void)noteInput {
     atomic_store_explicit(&_lastInput, now_ns(), memory_order_relaxed);
@@ -615,6 +616,36 @@ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
      * connection can use NLA. Only when the daemon would actually offer it. */
     if (!nla && [SecurityPolicy nlaMode] != RDPNlaModeOff)
         [SecurityPolicy storeNlaHashForAccount:acct typed:user password:password quiet:YES];
+    return YES;
+}
+
+- (BOOL)authenticateByReconnectCookieForUser:(NSString *)user {
+    if (_authenticated) return YES;
+    if (user.length == 0) return NO;
+    if (![Authenticator authenticationDisabled]) {
+        /* The cookie stands in for the password only. Everything else that can
+         * refuse a logon is checked again: it may have changed since the cookie
+         * was issued. */
+        int ulock = [SecurityPolicy lockedSecondsForUser:user address:_address];
+        if (ulock > 0) {
+            rdp_error("reconnect REFUSED for %s: account '%s' is locked out for %d more s",
+                      _address.UTF8String, user.UTF8String, ulock);
+            return NO;
+        }
+        NSDictionary *acct = [Authenticator accountInfoForName:user];
+        NSString *why = nil;
+        if (!acct || ![SecurityPolicy isUserAllowed:user info:acct reason:&why]) {
+            rdp_error("reconnect REFUSED for %s: %s", _address.UTF8String,
+                      why.length ? why.UTF8String : "unknown user");
+            return NO;
+        }
+        [SecurityPolicy recordSuccessForAddress:_address user:user];
+    }
+    _authenticated = YES;
+    _user = [user copy];
+    rdp_info("authentication OK for %s (user='%s', via auto-reconnect cookie)",
+             _address.UTF8String, _user.UTF8String);
+    [self auditLogon:@"success" user:_user reason:@"auto-reconnect cookie"];
     return YES;
 }
 

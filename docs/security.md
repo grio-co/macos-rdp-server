@@ -62,6 +62,7 @@ and lockout rules. Clients that do not request NLA still negotiate TLS.
 | `RDP_LOCKOUT_MINUTES` | `15` | Lockout length; doubles on each repeat (cap 24 h; resets on success or 24 h of good behaviour). |
 | `RDP_BIND_ADDRESS` | (any) | Listen address; `--bind <addr>` overrides. IPv4, IPv6, `localhost` (127.0.0.1 and ::1), host name. Default is IPv6 dual-stack any. |
 | `RDP_ALLOW_NO_AUTH` | unset | `1` skips authentication, **only when bound to loopback**; otherwise logged as an error and ignored. For tests. |
+| `RDP_RECONNECT_GRACE_SEC` | `60` | Seconds a dropped session (and its reconnect cookie) is kept; `0` disables automatic reconnection. |
 | `RDP_IDLE_TIMEOUT_MIN` | `0` (off) | Disconnect after this many minutes without keyboard or mouse input. |
 | `RDP_TLS_MIN` | `1.2` | Minimum TLS version for the RDP transport (`1.0`, `1.1`, `1.2`, `1.3`). |
 | `RDP_LEGACY_SECURITY` | unset | `1` also offers legacy Standard RDP Security (RC4, no server authentication) for clients that cannot do TLS. Off by default because offering it lets a man in the middle downgrade any client; never offered with `RDP_NLA=require`. |
@@ -87,6 +88,32 @@ locked for the same time. A successful logon resets the IP and user counters.
 Loopback is never locked out. Lockouts are in memory and reset on daemon restart.
 Trade-off: a remote attacker who fails five times against your username also
 locks you out of that username for 15 minutes (the same as Windows).
+
+## Automatic reconnection
+
+A Windows host gives each logged-on client an auto-reconnect cookie (MS-RDPBCGR
+5.5) so a client whose network dropped can come back without asking for the
+password again. The daemon does the same:
+
+- The cookie (16 random bytes) is sent once the session is active, inside the
+  TLS channel. It is kept in memory only and never logged.
+- A reconnecting client proves it has the cookie with an HMAC; the daemon then
+  logs that user on without checking a password. Lockout and the allowed-user
+  rules are still applied, and the audit log records the logon with
+  `reason="auto-reconnect cookie"`.
+- One cookie exists at a time and it works once; the resumed session gets a new
+  one. It stops working when the session ends on purpose (the user closed the
+  client, another user took over, idle timeout, the daemon stopped) and
+  `RDP_RECONNECT_GRACE_SEC` seconds (default 60) after a dropped connection.
+- Not used with legacy RDP security (`RDP_LEGACY_SECURITY=1`), where the channel
+  does not protect it, and not needed with NLA, where the client authenticates
+  through CredSSP on every connection.
+
+During the grace period the dropped session's virtual displays stay in place,
+the Mac stays awake and the built-in screen stays dimmed, exactly as while the
+client was connected. Only the same user can resume them; anyone else who logs
+on gets a fresh session after they are removed. `RDP_RECONNECT_GRACE_SEC=0`
+turns all of this off.
 
 ## Idle timeout
 

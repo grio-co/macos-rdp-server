@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEPS="${RDP_DEPS_DIR:-$ROOT/build/deps}"
 FI="$DEPS/freerdp-install/include"
-OUT="$ROOT/build/tests"
+OUT="${RDP_TEST_OUT:-$ROOT/build/tests}"
 mkdir -p "$OUT/tmp"
 export TEST_TMP="$OUT/tmp"
 WARN=(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
@@ -59,6 +59,10 @@ clang -fobjc-arc -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_update_verify.m
 clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_flowcontrol.c" \
     "$ROOT/protocol/RDPFlowControl.c" -o "$OUT/test_flowcontrol"
 "$OUT/test_flowcontrol"
+
+clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_reconnect.c" \
+    "$ROOT/protocol/RDPReconnect.c" -o "$OUT/test_reconnect"
+"$OUT/test_reconnect"
 
 clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_ima.c" \
     "$ROOT/audio/ImaAdpcm.c" -lm -o "$OUT/test_ima"

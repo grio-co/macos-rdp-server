@@ -82,6 +82,15 @@ typedef NS_ENUM(int, RDPNlaMode) {
                     password:(nullable NSString *)password
                       domain:(nullable NSString *)domain;
 
+/* A client proved it holds the auto-reconnect cookie issued to `user`'s session
+ * (protocol/RDPReconnect.h). Lockout and the allowed-user rules still apply.
+ * Returns NO if the user may not log on now; the caller then falls back to the
+ * password in the Client Info PDU. */
+- (BOOL)authenticateByReconnectCookieForUser:(NSString *)user;
+
+/* Short name of the authenticated account; nil until authenticated. */
+@property (nonatomic, readonly, nullable) NSString *user;
+
 - (void)noteInput;
 - (void)markActive;
 - (BOOL)idleTimeoutExceeded;

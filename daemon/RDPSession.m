@@ -900,7 +900,17 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     /* Displays handed to this session that it never got to use. */
     if (_adopted) { [_adopted destroy]; _adopted = nil; }
 
-    if (_peer) { rdp_peer_destroy(_peer); _peer = NULL; }
+    if (_peer) {
+        /* FreeRDP owns the socket once the peer is initialized (its transport's
+         * socket BIO is BIO_CLOSE) and closes it here. Closing it again is not
+         * harmless: by then the accept queue may have handed the same descriptor
+         * number to the next connection — exactly what happens when a client
+         * reconnects the moment its old connection drops — and the second close
+         * would kill that new connection. */
+        rdp_peer_destroy(_peer);
+        _peer = NULL;
+        _fd = -1;
+    }
     if (_fd >= 0) { close(_fd); _fd = -1; }
 
     _sessionState = RDPSessionStateDisconnected;

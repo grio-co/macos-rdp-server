@@ -187,7 +187,7 @@ Windows host = Remote Desktop Services on Windows 10/11 or Server, with `mstsc` 
 | Drive redirection | RDPDR, client drives appear in the session | Done: RDPDR through a WebDAV bridge; `RDP_RDPDR_ENABLED=0` disables | mstsc Local Resources > Drives |
 | Frame-ack flow control | Server paces frames on client acks | In progress | Watch the verbose log under a throttled link |
 | Adaptive bitrate | Bitrate follows measured bandwidth and RTT | In progress | Throttle the link (Network Link Conditioner) and watch quality |
-| Reconnect | Auto-reconnect after a network blip, session kept | Done: auto-reconnect cookie (no password prompt) and the session's virtual displays are kept for `RDP_RECONNECT_GRACE_SEC` (60 s), so windows stay put; `0` turns it off. The same user connecting again while the old connection is still open resumes the same way | Drop Wi-Fi briefly (section 10.3); `tests/integration/run-display-test.sh` covers the cookie, `--virtual` the kept displays |
+| Reconnect | Auto-reconnect after a network blip, session kept | Done: auto-reconnect cookie (no password prompt) and the session's virtual displays are kept for `RDP_RECONNECT_GRACE_SEC` (60 s), so windows stay put; `0` turns it off. The same user connecting again while the old connection is still open resumes the same way | Drop Wi-Fi briefly (section 10.3); `tests/integration/run-display-test.sh` covers the cookie, `--virtual` the kept displays; `run-reconnect-test.sh` covers handover and grace expiry |
 | Idle timeout | Session limits from policy | Done: `RDP_IDLE_TIMEOUT_MIN`, default off | Set it to 1, leave the session idle |
 | Lockout | Account lockout policy | Done: per IP and user, `RDP_LOCKOUT_*` | Five bad passwords, then connect; see [security.md](security.md) |
 | Audit log | Security event log (4624/4625) | Done: `~/Library/Logs/macos-rdp-connections.log` | Connect and disconnect, read the log |
@@ -207,6 +207,8 @@ Integration (headless `rdp_probe` client against a loopback, no-auth test daemon
 tests/integration/run-display-test.sh            # serves the main display; nothing on screen changes
 tests/integration/run-display-test.sh --virtual  # real virtual displays; expects 2 monitors
 ```
+
+`tests/integration/run-reconnect-test.sh [--virtual]` covers the two reconnection paths the display test does not: the same user connecting while the old connection is still open (handover), and, with `--virtual`, a client that never comes back (kept displays released after the grace period, physical displays put back).
 
 `--virtual` temporarily moves the physical displays aside and restores them afterwards, so the screen flickers and windows may jump; do not run it while someone is working on the Mac. Variables: `RDP_PROBE_ARGS` adds client options (word-split, e.g. `RDP_PROBE_ARGS=/sec:rdp`), `RDP_TEST_LOG_LEVEL` sets the daemon log level (default `verbose`), `RDP_TEST_BIN` the binary, `RDP_TEST_LOG` the log path. Build output can live outside the repo: `RDP_TEST_OUT` (unit test binaries, default `build/tests`) and `RDP_PROBE_DIR` (probe and its daemon log, default `build/probe`).
 

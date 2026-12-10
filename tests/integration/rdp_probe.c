@@ -5,7 +5,9 @@
  * then drops the connection without saying goodbye and reconnects with the
  * auto-reconnect cookie the server issued.
  *
- *   rdp_probe [--expect-monitors N] [--reconnect] -- <FreeRDP client args, e.g. /v:127.0.0.1:33899 ...>
+ * --quick skips the layout changes: connect, see the first output, then hold.
+ *
+ *   rdp_probe [--expect-monitors N] [--quick] [--reconnect] -- <FreeRDP client args, e.g. /v:127.0.0.1:33899 ...>
  *
  * Exit status 0 when every step was observed. Built against Homebrew FreeRDP's
  * client libraries by tests/integration/build-probe.sh; driven by
@@ -70,7 +72,7 @@ static UINT32 g_slowMs, g_stallMs;
  * --hold-until: end the hold early once this file exists. */
 static UINT32 g_holdMs;
 static const char *g_holdUntil;
-static bool g_reconnect;
+static bool g_reconnect, g_quick;
 static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {
     g_cmds++;
     if (g_stallMs && g_cmds == 30) {
@@ -155,6 +157,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--hold-ms") == 0 && i + 1 < argc) g_holdMs = (UINT32)atoi(argv[++i]);
         else if (strcmp(argv[i], "--hold-until") == 0 && i + 1 < argc) g_holdUntil = argv[++i];
         else if (strcmp(argv[i], "--reconnect") == 0) g_reconnect = true;
+        else if (strcmp(argv[i], "--quick") == 0) g_quick = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
     }
     if (sep < 0) { fprintf(stderr, "usage: %s [--expect-monitors N] [--hold-ms N [--hold-until FILE]] -- <client args>\n", argv[0]); return 2; }
@@ -204,6 +207,7 @@ int main(int argc, char **argv) {
             if (g_resets >= 1 && g_caps && now - stepT > 2000) {
                 printf("step 1: initial output %ux%u, %d surface(s), %llu frame(s)\n",
                        g_w, g_h, g_creates, (unsigned long long)g_cmds);
+                if (g_quick) { step = 4; continue; }
                 printf("step 2: request 1600x900\n");
                 if (!send_layout(one, 1)) { rc = fail("send layout"); break; }
                 step = 1; stepT = now; cmdsAtStep = g_cmds;

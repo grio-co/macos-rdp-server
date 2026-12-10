@@ -49,6 +49,7 @@ Test client: Windows `mstsc` → macOS Tahoe 26 arm64. Release binaries are buil
 | 3.4 | Click-drag | Drag a window / select text | Works | ❓ |
 | 3.5 | Scroll wheel (vert/horiz) | Scroll a page | Scrolls correct direction | ❓ |
 | 3.6 | Keyboard — letters/numbers/symbols | Type in TextEdit | Correct chars | ❓ |
+| 3.6b | Keyboard layout after a crash | With a non-US client connected, `kill -9` the daemon, then let launchd restart it | Log: `an earlier run left the keyboard layout on … — back to …`; the Mac's input source is the user's own again | ✅ (probe announcing German; US restored at the next start) |
 | 3.6a | Keyboard — non-US client layout | From a client with a German / French / UK keyboard, type letters, digits, punctuation and AltGr characters (@ € { } \\) | Same characters as on the client; the Mac's input menu shows the matching layout during the session and the original one after | ❓ needs a non-US client |
 | 3.7 | Modifiers (⌘ ⌥ ⌃ ⇧) + shortcuts | ⌘C / ⌘V / ⌘Tab / ⌘Space | Work | ❓ |
 | 3.8 | Special keys (F1-F12, Esc, arrows, Del) | Press them | Work | ❓ |

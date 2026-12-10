@@ -11,6 +11,7 @@
 #import "daemon/AutoUpdate.h"
 #import "daemon/SecurityPolicy.h"
 #import "daemon/DisplayControl.h"
+#import "input/KeyboardLayout.h"
 #import "audio/AudioCapture.h"
 #define RDP_LOG_COMPONENT "main"
 #include "logging/RDPLog.h"
@@ -153,6 +154,8 @@ int main(int argc, char *argv[]) {
         /* An earlier run that died mid-session may have left the built-in panel
          * dimmed to black; put its brightness back before serving anyone. */
         [DisplayControl restoreBrightnessLeftDimmed];
+        /* Likewise the keyboard layout, if that run had selected the client's. */
+        [KeyboardLayoutSwitcher restoreInputSourceLeftSelected];
 
         AppDelegate *delegate = [[AppDelegate alloc] init];
         server = [[RDPServer alloc] initWithPort:port];

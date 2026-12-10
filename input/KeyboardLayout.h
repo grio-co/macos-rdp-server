@@ -24,6 +24,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)applyClientLayout:(uint32_t)klid;
 /* Back to what was selected before -applyClientLayout:. Safe to call always. */
 - (void)restore;
+
+/* Call once at daemon start, on the main thread. While the client's layout is
+ * selected, what the user had is recorded in ~/.macos-rdp/input-source.plist;
+ * if an earlier run died before putting it back, this does (and removes a
+ * layout that run had added to the input menu). */
++ (void)restoreInputSourceLeftSelected;
 @end
 
 NS_ASSUME_NONNULL_END

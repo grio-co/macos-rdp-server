@@ -14,6 +14,8 @@
 #include <freerdp/server/rdpsnd.h>
 #include <freerdp/channels/wtsvc.h>
 #include <winpr/wtsapi.h>
+
+#include "protocol/RDPNetStats.h"
 #include "protocol/RDPClipboard.h"
 
 typedef struct rdp_peer_context RDPPeerContext;
@@ -161,6 +163,10 @@ struct rdp_peer_context {
     bool                 activated;
     bool                 channelsStarted; /* static-channel hellos sent (first activation) */
     bool                 logonInfoSent;   /* Save Session Info logon notification sent */
+    /* Continuous network auto-detect (protocol/RDPNetStats.h). Run loop only,
+     * under xportLock. */
+    RDPRttStats          rtt;
+    bool                 rttReported;     /* first result logged */
     bool                 gfxOutputReady;  /* first ResetGraphics + surfaces sent */
     bool                 audioReady; /* set by rdpsnd Activated callback */
     uint32_t             audioSendFailures; /* rdpsnd sends rejected, for the log */
@@ -343,6 +349,11 @@ bool rdp_peer_send_reconnect_cookie(freerdp_peer *peer, uint32_t logonId,
 bool rdp_peer_get_reconnect_cookie(freerdp_peer *peer, uint32_t *logonId,
                                    uint8_t verifier[16], uint8_t clientRandom[32]);
 bool rdp_peer_connection_lost(freerdp_peer *peer);
+
+/* Round-trip time to the client in ms, measured by continuous network
+ * auto-detect (RDP_NET_AUTODETECT, on by default; needs a client that supports
+ * it). Returns false until there is a measurement. Any thread. */
+bool rdp_peer_get_rtt(freerdp_peer *peer, uint32_t *baseMs, uint32_t *averageMs);
 
 /*
  * RDPDR (drive redirection) channel support.

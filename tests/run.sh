@@ -64,6 +64,10 @@ clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_reconnect.c" \
     "$ROOT/protocol/RDPReconnect.c" -o "$OUT/test_reconnect"
 "$OUT/test_reconnect"
 
+clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_netstats.c" \
+    "$ROOT/protocol/RDPNetStats.c" -o "$OUT/test_netstats"
+"$OUT/test_netstats"
+
 clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_ima.c" \
     "$ROOT/audio/ImaAdpcm.c" -lm -o "$OUT/test_ima"
 "$OUT/test_ima"

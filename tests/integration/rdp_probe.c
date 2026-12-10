@@ -23,6 +23,7 @@
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/event.h>
+#include <freerdp/autodetect.h>
 #include <winpr/synch.h>
 #include <winpr/sysinfo.h>
 #include <stdio.h>
@@ -73,6 +74,18 @@ static UINT32 g_slowMs, g_stallMs;
 static UINT32 g_holdMs;
 static const char *g_holdUntil;
 static bool g_reconnect, g_quick;
+/* --expect-netchar: the server must report the round-trip time it measured
+ * (Network Characteristics Result); needs /network:auto among the client args. */
+static bool g_expectNetchar;
+static int  g_netchars;
+static pNetworkCharacteristicsResult o_netchar;
+static BOOL w_netchar(rdpAutoDetect *ad, RDP_TRANSPORT_TYPE transport, UINT16 seq,
+                      const rdpNetworkCharacteristicsResult *r) {
+    if (g_netchars++ == 0)
+        printf("  network characteristics: base RTT %u ms, average RTT %u ms\n",
+               r->baseRTT, r->averageRTT);
+    return o_netchar ? o_netchar(ad, transport, seq, r) : TRUE;
+}
 static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {
     g_cmds++;
     if (g_stallMs && g_cmds == 30) {
@@ -158,6 +171,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--hold-until") == 0 && i + 1 < argc) g_holdUntil = argv[++i];
         else if (strcmp(argv[i], "--reconnect") == 0) g_reconnect = true;
         else if (strcmp(argv[i], "--quick") == 0) g_quick = true;
+        else if (strcmp(argv[i], "--expect-netchar") == 0) g_expectNetchar = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
     }
     if (sep < 0) { fprintf(stderr, "usage: %s [--expect-monitors N] [--hold-ms N [--hold-until FILE]] -- <client args>\n", argv[0]); return 2; }
@@ -180,6 +194,10 @@ int main(int argc, char **argv) {
     freerdp_settings_set_bool(s, FreeRDP_SupportDisplayControl, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_DynamicResolutionUpdate, TRUE);
 
+    if (ctx->autodetect) {
+        o_netchar = ctx->autodetect->NetworkCharacteristicsResult;
+        ctx->autodetect->NetworkCharacteristicsResult = w_netchar;
+    }
     if (!freerdp_connect(ctx->instance)) return fail("connect");
     printf("connected\n");
 
@@ -239,6 +257,8 @@ int main(int argc, char **argv) {
         }
     }
     if (step < 4 && rc == 0) rc = fail("disconnected early");
+    if (rc == 0 && g_expectNetchar && g_netchars == 0)
+        rc = fail("no network characteristics result from server");
 
     /* Auto-reconnect (MS-RDPBCGR 5.5): freerdp_reconnect() closes the transport
      * without a Disconnect Provider Ultimatum — to the server, a lost connection

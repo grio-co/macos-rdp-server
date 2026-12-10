@@ -163,6 +163,7 @@ Test client: Windows `mstsc` → macOS Tahoe 26 arm64. Release binaries are buil
 | `RDP_HIDPI` | 1 | `0` forces a 1x (non-Retina) desktop, ignoring `RDP_SCALE` and the client scale |
 | `RDP_SCALE` | unset (follow client) | Desktop scale in percent (>= 100); capped so the desktop stays at least 800x600 points |
 | `RDP_PHYSICAL_DISPLAYS` | aside | While a virtual display is active: `aside` moves physical displays to the right of it, `mirror` mirrors them. Restored on disconnect |
+| `RDP_NET_AUTODETECT` | 1 | `0` = do not offer network auto-detect (no round-trip measurement, no connection-quality data for the client) |
 | `RDP_RECONNECT_GRACE_SEC` | 60 | How long a session whose connection dropped is kept for its client to reconnect (virtual displays stay, reconnect cookie valid). `0` = off: every drop ends the session. Max 3600 |
 | `RDP_NO_TCC_PROMPT` | 0 | `1` does not pop the Screen Recording / Accessibility prompts (headless and test runs) |
 | `RDP_DISPLAY_MODE_HELPER` | the daemon itself | Path of the executable run as `--set-display-mode id w h pw` to change a virtual display's mode (tests) |
@@ -185,8 +186,10 @@ Windows host = Remote Desktop Services on Windows 10/11 or Server, with `mstsc` 
 | Audio out | RDPSND to the client | Done | mstsc "play on this computer"; `RDP_AUDIO_LOCAL=0` for remote only |
 | Audio in | Microphone redirection | Done, opt in: `RDP_AUDIO_INPUT=1` | mstsc "record from this computer" |
 | Drive redirection | RDPDR, client drives appear in the session | Done: RDPDR through a WebDAV bridge; `RDP_RDPDR_ENABLED=0` disables | mstsc Local Resources > Drives |
-| Frame-ack flow control | Server paces frames on client acks | In progress | Watch the verbose log under a throttled link |
-| Adaptive bitrate | Bitrate follows measured bandwidth and RTT | In progress | Throttle the link (Network Link Conditioner) and watch quality |
+| Frame-ack flow control | Server paces frames on client acks | Done: captures are skipped while the client is behind, and a client that stops acknowledging cannot freeze the session. Checked with the probe as a slow, stalling client; a throttled link with mstsc is untested | `RDP_PROBE_PRE="--slow-ms 150 --stall-ms 2500" tests/integration/run-display-test.sh`, then look for `flow:` lines in the daemon log |
+| Adaptive bitrate | Bitrate follows measured bandwidth and RTT | Done: bitrate moves between 15% and 100% of the target on acknowledgement latency and skipped captures (with the slow probe it steps down to the floor within about 3 s). Picture quality on a throttled link with mstsc is untested | Same run as above; look for `adaptive bitrate:` lines. For a real link, Network Link Conditioner |
+| Network auto-detect | Measures round-trip time continuously and reports it to the client (mstsc's connection-quality indicator) | Done: connect-time and continuous RTT measurement, result sent to the client every few seconds; `RDP_NET_AUTODETECT=0` turns it off. No bandwidth measurement. Indicator in mstsc untested | `run-display-test.sh` (the probe requires a result); log line `network: round trip N ms` |
+| Refresh request | Client asks for a repaint (Refresh Rect) and gets one | Done: answered with a keyframe | Cover and uncover the mstsc window; log line `client asked for a refresh` |
 | Reconnect | Auto-reconnect after a network blip, session kept | Done: auto-reconnect cookie (no password prompt) and the session's virtual displays are kept for `RDP_RECONNECT_GRACE_SEC` (60 s), so windows stay put; `0` turns it off. The same user connecting again while the old connection is still open resumes the same way | Drop Wi-Fi briefly (section 10.3); `tests/integration/run-display-test.sh` covers the cookie, `--virtual` the kept displays; `run-reconnect-test.sh` covers handover and grace expiry |
 | Idle timeout | Session limits from policy | Done: `RDP_IDLE_TIMEOUT_MIN`, default off | Set it to 1, leave the session idle |
 | Lockout | Account lockout policy | Done: per IP and user, `RDP_LOCKOUT_*` | Five bad passwords, then connect; see [security.md](security.md) |

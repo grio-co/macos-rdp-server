@@ -167,6 +167,8 @@ struct rdp_peer_context {
      * under xportLock. */
     RDPRttStats          rtt;
     RDPBwStats           bw;
+    uint64_t             heartbeatMs;     /* last Heartbeat PDU sent */
+    bool                 heartbeatLogged;
     bool                 bwStopDue;       /* Start sent; Stop goes out after the next flush */
     uint16_t             bwStopSeq;
     bool                 rttReported;     /* first result logged */

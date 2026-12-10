@@ -24,6 +24,7 @@
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/event.h>
 #include <freerdp/autodetect.h>
+#include <freerdp/heartbeat.h>
 #include <winpr/synch.h>
 #include <winpr/sysinfo.h>
 #include <stdio.h>
@@ -79,6 +80,15 @@ static bool g_reconnect, g_quick;
 static bool g_expectNetchar;
 static int  g_netchars;
 static pNetworkCharacteristicsResult o_netchar;
+/* --expect-heartbeat: the server must send Heartbeat PDUs; needs /heartbeat. */
+static bool g_expectHeartbeat;
+static int  g_heartbeats;
+static BOOL w_heartbeat(freerdp *instance, BYTE period, BYTE count1, BYTE count2) {
+    (void)instance;
+    if (g_heartbeats++ == 0)
+        printf("  heartbeat: every %u s, warn after %u, reconnect after %u\n", period, count1, count2);
+    return TRUE;
+}
 static BOOL w_netchar(rdpAutoDetect *ad, RDP_TRANSPORT_TYPE transport, UINT16 seq,
                       const rdpNetworkCharacteristicsResult *r) {
     static bool sawBandwidth;
@@ -182,6 +192,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--reconnect") == 0) g_reconnect = true;
         else if (strcmp(argv[i], "--quick") == 0) g_quick = true;
         else if (strcmp(argv[i], "--expect-netchar") == 0) g_expectNetchar = true;
+        else if (strcmp(argv[i], "--expect-heartbeat") == 0) g_expectHeartbeat = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
     }
     if (sep < 0) { fprintf(stderr, "usage: %s [--expect-monitors N] [--hold-ms N [--hold-until FILE]] -- <client args>\n", argv[0]); return 2; }
@@ -208,6 +219,7 @@ int main(int argc, char **argv) {
         o_netchar = ctx->autodetect->NetworkCharacteristicsResult;
         ctx->autodetect->NetworkCharacteristicsResult = w_netchar;
     }
+    if (ctx->instance->heartbeat) ctx->instance->heartbeat->ServerHeartbeat = w_heartbeat;
     if (!freerdp_connect(ctx->instance)) return fail("connect");
     printf("connected\n");
 
@@ -267,6 +279,8 @@ int main(int argc, char **argv) {
         }
     }
     if (step < 4 && rc == 0) rc = fail("disconnected early");
+    if (rc == 0 && g_expectHeartbeat && g_heartbeats < 3)
+        rc = fail("fewer than 3 heartbeats from server");
     if (rc == 0 && g_expectNetchar && g_netchars == 0)
         rc = fail("no network characteristics result from server");
 

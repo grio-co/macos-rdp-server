@@ -3,6 +3,7 @@
 #import "daemon/SecurityPolicy.h"
 #import <sys/socket.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
 #import <arpa/inet.h>
 #import <netdb.h>
 #import <fcntl.h>
@@ -234,6 +235,27 @@ static NSString *client_address_string(const struct sockaddr_storage *ss) {
     return [NSString stringWithUTF8String:buf];
 }
 
+/* Notice a client that vanished (laptop lid, Wi-Fi gone, cable pulled) in under
+ * half a minute. Left to TCP's defaults that takes many minutes, during which
+ * the session keeps the Mac awake, dimmed and rearranged for nobody — and only
+ * once it ends does the reconnect grace period start.
+ *   keepalive       an idle connection is probed after 10 s, then every 5 s,
+ *                   and dropped after 3 unanswered probes (25 s)
+ *   RXT_CONNDROPTIME  a connection with unacknowledged data (frames in flight,
+ *                   where keepalive never fires) is dropped after 20 s of
+ *                   retransmitting */
+static void configure_client_socket(int fd) {
+    int on = 1, idle = 10, interval = 5, count = 3, rxtDrop = 20;
+    int rc = 0;
+    rc |= setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    rc |= setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+    rc |= setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    rc |= setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+    rc |= setsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &rxtDrop, sizeof(rxtDrop));
+    if (rc != 0)
+        rdp_verbose("could not set every dead-connection option on fd %d: %s", fd, strerror(errno));
+}
+
 - (void)acceptConnectionOnFd:(int)listenFd {
     struct sockaddr_storage clientAddr = {0};
     socklen_t len = sizeof(clientAddr);
@@ -259,6 +281,7 @@ static NSString *client_address_string(const struct sockaddr_storage *ss) {
     }
 
     rdp_verbose("accepted connection from %s (fd=%d)", addr.UTF8String, clientFd);
+    configure_client_socket(clientFd);
 
     RDPSession *session = [[RDPSession alloc] initWithFileDescriptor:clientFd
                                                        clientAddress:addr];

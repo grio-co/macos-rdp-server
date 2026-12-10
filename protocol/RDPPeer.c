@@ -16,12 +16,14 @@
 #include <freerdp/channels/wtsvc.h>
 #include <freerdp/channels/drdynvc.h>
 #include <freerdp/session.h>
+#include <freerdp/autodetect.h>
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include <winpr/ssl.h>
 #include <winpr/synch.h>
 #include <winpr/wtsapi.h>
 #include <winpr/stream.h>
+#include <winpr/sysinfo.h>
 #include <string.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -245,7 +247,12 @@ static bool peer_load_certificate(freerdp_peer *peer) {
 static void peer_apply_settings(freerdp_peer *peer) {
     rdpSettings *s = peer->context->settings;
     /* Only set what we actually use. Every extra setting is dead weight. */
-    freerdp_settings_set_bool(s,   FreeRDP_NetworkAutoDetect,       FALSE);
+    /* Network Characteristics Detection: offered here, used only if the client
+     * announces support too (FreeRDP clears the setting otherwise). Brings the
+     * connect-time RTT probe and the continuous one in rdp_peer_run_once. */
+    const char *nad = getenv("RDP_NET_AUTODETECT");
+    freerdp_settings_set_bool(s,   FreeRDP_NetworkAutoDetect,
+                              !(nad && strcmp(nad, "0") == 0));
     freerdp_settings_set_bool(s,   FreeRDP_SupportGraphicsPipeline, TRUE);
     freerdp_settings_set_bool(s,   FreeRDP_GfxH264,                 TRUE);
     freerdp_settings_set_bool(s,   FreeRDP_GfxAVC444,               FALSE);
@@ -1035,6 +1042,77 @@ static BOOL peer_suppress_output(rdpContext *context, BYTE allow,
     return TRUE;
 }
 
+/* Refresh Rect PDU: the client lost part of its picture (its window was
+ * uncovered, its surface was recreated) and asks for it again. The picture is
+ * H.264, so the way to resend an area is a keyframe of the monitors. */
+static BOOL peer_refresh_rect(rdpContext *context, BYTE count, const RECTANGLE_16 *areas) {
+    (void)areas;
+    RDPPeerContext *ctx = (RDPPeerContext *)context;
+    pthread_mutex_lock(&ctx->xportLock);
+    for (uint32_t i = 0; i < ctx->surfaceCount; i++) {
+        ctx->surfaceKeyframeSent[i]      = false;
+        ctx->surfaceKeyframeRequested[i] = true;
+    }
+    if (ctx->callbacks.onKeyframeRequest)
+        ctx->callbacks.onKeyframeRequest(ctx->callbacks.userdata, -1);
+    pthread_mutex_unlock(&ctx->xportLock);
+    rdp_verbose("client asked for a refresh (%u area(s)) — forcing keyframe", count);
+    return TRUE;
+}
+
+/* ── Network auto-detect (MS-RDPBCGR 2.2.14) ───────────────────────────── */
+
+/* RTT Measure Response, on the run loop inside CheckFileDescriptor (xportLock
+ * held). Every few samples the client is told the result, as a Windows host
+ * does; mstsc's connection-quality indicator shows it. */
+static BOOL peer_rtt_response(rdpAutoDetect *autodetect, RDP_TRANSPORT_TYPE transport,
+                              UINT16 sequenceNumber) {
+    RDPPeerContext *ctx = (RDPPeerContext *)autodetect->context;
+    bool report = false;
+    if (!rdp_rtt_on_response(&ctx->rtt, sequenceNumber, GetTickCount64(), &report))
+        return TRUE;                 /* connect-time probe, or a late answer */
+    if (!report || !autodetect->NetworkCharacteristicsResult) return TRUE;
+    rdpNetworkCharacteristicsResult result = {
+        .type       = RDP_NETCHAR_RESULT_TYPE_BASE_RTT_AVG_RTT,
+        .baseRTT    = rdp_rtt_base(&ctx->rtt),
+        .averageRTT = rdp_rtt_average(&ctx->rtt),
+    };
+    if (!autodetect->NetworkCharacteristicsResult(autodetect, transport, sequenceNumber, &result))
+        rdp_verbose("network: result could not be sent");
+    if (!ctx->rttReported) {
+        ctx->rttReported = true;
+        rdp_info("network: round trip %u ms (base %u ms) — reported to the client",
+                 result.averageRTT, result.baseRTT);
+    } else {
+        rdp_verbose("network: round trip %u ms (base %u ms, %llu lost)", result.averageRTT,
+                    result.baseRTT, (unsigned long long)ctx->rtt.lost);
+    }
+    return TRUE;
+}
+
+/* Run loop, xportLock held: send the next RTT Measure Request when it is due. */
+static void peer_rtt_tick(freerdp_peer *peer) {
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    rdpAutoDetect *ad = peer->context->autodetect;
+    if (!ctx->activated || !ctx->logonInfoSent || !ad || !ad->RTTMeasureRequest) return;
+    if (!freerdp_settings_get_bool(peer->context->settings, FreeRDP_NetworkAutoDetect)) return;
+    uint16_t seq = 0;
+    if (!rdp_rtt_next_request(&ctx->rtt, GetTickCount64(), &seq)) return;
+    if (!ad->RTTMeasureRequest(ad, RDP_TRANSPORT_TCP, seq))
+        rdp_verbose("network: RTT request could not be sent");
+}
+
+bool rdp_peer_get_rtt(freerdp_peer *peer, uint32_t *baseMs, uint32_t *averageMs) {
+    if (!peer || !peer->context) return false;
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    pthread_mutex_lock(&ctx->xportLock);
+    uint32_t base = rdp_rtt_base(&ctx->rtt), avg = rdp_rtt_average(&ctx->rtt);
+    pthread_mutex_unlock(&ctx->xportLock);
+    if (baseMs) *baseMs = base;
+    if (averageMs) *averageMs = avg;
+    return base != 0;
+}
+
 static BOOL peer_activate(freerdp_peer *peer) {
     RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
     ctx->activated = true;
@@ -1303,6 +1381,10 @@ freerdp_peer *rdp_peer_create(int fd, const RDPPeerCallbacks *callbacks) {
     /* Handle minimize/restore (Suppress Output) so the window doesn't come back
      * black. SuppressOutput lives on rdpUpdate in 3.x. */
     peer->context->update->SuppressOutput = peer_suppress_output;
+    peer->context->update->RefreshRect    = peer_refresh_rect;
+    rdp_rtt_init(&ctx->rtt);
+    if (peer->context->autodetect)
+        peer->context->autodetect->RTTMeasureResponse = peer_rtt_response;
 
     /* Input is on rdpContext, not on freerdp_peer in 3.x. */
     peer->context->input->KeyboardEvent        = peer_keyboard;
@@ -1478,6 +1560,8 @@ bool rdp_peer_run_once(freerdp_peer *peer) {
      * cliprdr callbacks write responses back over the transport, hence under
      * xportLock, which we hold here. */
     if (ok && ctx->clip) rdp_clip_pump(ctx->clip);
+
+    if (ok) peer_rtt_tick(peer);
 
     /* Drain rdpdr static VC messages (RDP_RDPDR_ENABLED=1 only). */
     if (ok && ctx->rdpdrEvent &&

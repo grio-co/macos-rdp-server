@@ -168,6 +168,15 @@ struct rdp_peer_context {
      * always taken BEFORE xportLock. progEpoch is the layout a context was
      * made for. */
     pthread_mutex_t      encLock;
+    /* The client has no graphics pipeline at all: pictures go out as RemoteFX
+     * surface bits or bitmap updates (protocol/RDPLegacyGfx.h). Decided in
+     * PostConnect. The encoders are guarded by encLock; the rest by xportLock. */
+    bool                 legacyOutput;
+    bool                 legacyAcks;                       /* frames are acknowledged */
+    uint32_t             legacyAckSeen;                    /* last ack_frame_id handled */
+    bool                 legacyFullOwed[RDP_MAX_MONITORS]; /* next frame: whole picture */
+    uint64_t             legacySentMs[RDP_MAX_MONITORS];   /* pacing without acks */
+    void                *legacyEnc[RDP_MAX_MONITORS];      /* RDPLegacyEncoder * */
     void                *prog[RDP_MAX_MONITORS];       /* PROGRESSIVE_CONTEXT * */
     uint32_t             progEpoch[RDP_MAX_MONITORS];
     bool                 outputSuppressed; /* client minimized: Suppress Output PDU -> pause sends */
@@ -302,13 +311,15 @@ bool rdp_peer_send_h264_frame(freerdp_peer *peer,
                                uint16_t dirtyW, uint16_t dirtyH);
 
 /* true once the client's graphics capabilities are known AND it cannot decode
- * H.264: the session must then hand captured pixels to rdp_peer_send_raw_frame
+ * H.264 (or has no graphics pipeline at all): the session must then hand captured pixels to rdp_peer_send_raw_frame
  * instead of the H.264 encoder. Any thread. */
 bool rdp_peer_gfx_wants_raw(freerdp_peer *peer);
 
 /*
  * Send a captured frame to a client without H.264: RemoteFX progressive
- * (MS-RDPEGFX CAPROGRESSIVE), encoded here in software from the raw pixels.
+ * (MS-RDPEGFX CAPROGRESSIVE), or for a client without the graphics pipeline
+ * RemoteFX surface bits / bitmap updates; encoded here in software from the
+ * raw pixels.
  *
  * bgra/stride: the whole monitor picture, 32-bit BGRX, top-down, width x height
  * (must match the monitor); only valid during the call. dirty*: what changed,

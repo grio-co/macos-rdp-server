@@ -104,6 +104,9 @@ static BOOL w_netchar(rdpAutoDetect *ad, RDP_TRANSPORT_TYPE transport, UINT16 se
 /* --no-h264: connect as a client that cannot decode H.264; every frame must then
  * arrive in another codec, and decode. */
 static bool g_noH264;
+/* --legacy: connect without the graphics pipeline (use -gfx among the client
+ * args, plus /rfx or /bpp:16 to pick the codec); only the picture is checked. */
+static bool g_legacy;
 static uint64_t g_avcCmds, g_progCmds, g_cmdErrors;
 static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {
     g_cmds++;
@@ -189,6 +192,34 @@ static int fail_dropped(rdpContext *ctx, const char *what) {
     return 1;
 }
 
+/* Decoding without an error is not yet a picture: a desktop is neither one flat
+ * colour nor black. Sample the client's framebuffer. */
+static int check_picture(rdpContext *ctx) {
+    rdpGdi *gdi = ctx->gdi;
+    if (!gdi || !gdi->primary_buffer || gdi->width <= 0 || gdi->height <= 0)
+        return fail("no client framebuffer");
+    uint64_t lit = 0, total = 0;
+    uint32_t first = 0;
+    bool varied = false;
+    const UINT32 bpp = FreeRDPGetBytesPerPixel(gdi->dstFormat);
+    for (INT32 y = 0; y < gdi->height; y += 8) {
+        const BYTE *row = gdi->primary_buffer + (size_t)y * gdi->stride;
+        for (INT32 x = 0; x < gdi->width; x += 8) {
+            uint32_t px = 0;
+            memcpy(&px, row + (size_t)x * bpp, bpp < 4 ? bpp : 4);
+            px &= 0x00FFFFFFu;
+            if (total++ == 0) first = px;
+            else if (px != first) varied = true;
+            if (px) lit++;
+        }
+    }
+    printf("  picture: %ux%u, %llu%% of sampled pixels lit, %s\n", (unsigned)gdi->width,
+           (unsigned)gdi->height, (unsigned long long)(total ? lit * 100 / total : 0),
+           varied ? "varied" : "one flat colour");
+    return (!varied || lit == 0) ? fail("decoded picture is blank") : 0;
+}
+
+
 int main(int argc, char **argv) {
     UINT32 expectMonitors = 2;
     int sep = -1;
@@ -203,6 +234,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--expect-netchar") == 0) g_expectNetchar = true;
         else if (strcmp(argv[i], "--expect-heartbeat") == 0) g_expectHeartbeat = true;
         else if (strcmp(argv[i], "--no-h264") == 0) g_noH264 = true;
+        else if (strcmp(argv[i], "--legacy") == 0) g_legacy = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
     }
     if (sep < 0) { fprintf(stderr, "usage: %s [--expect-monitors N] [--hold-ms N [--hold-until FILE]] -- <client args>\n", argv[0]); return 2; }
@@ -220,7 +252,7 @@ int main(int argc, char **argv) {
     if (freerdp_client_settings_parse_command_line(ctx->settings, cargc, cargv, FALSE) < 0)
         return fail("client arguments");
     rdpSettings *s = ctx->settings;
-    freerdp_settings_set_bool(s, FreeRDP_SupportGraphicsPipeline, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_SupportGraphicsPipeline, g_legacy ? FALSE : TRUE);
     freerdp_settings_set_bool(s, FreeRDP_GfxH264, g_noH264 ? FALSE : TRUE);
     if (g_noH264) {
         freerdp_settings_set_bool(s, FreeRDP_GfxAVC444, FALSE);
@@ -250,6 +282,21 @@ int main(int argc, char **argv) {
     };
 
     int rc = 0, step = 0;
+    if (g_legacy) {
+        /* No GFX, no DISP: just let the picture arrive for a while. */
+        printf("legacy client: %u bpp, RemoteFX %s\n",
+               (unsigned)freerdp_settings_get_uint32(s, FreeRDP_ColorDepth),
+               freerdp_settings_get_bool(s, FreeRDP_RemoteFxCodec) ? "yes" : "no");
+        for (uint64_t end = GetTickCount64() + 5000; rc == 0 && GetTickCount64() < end;) {
+            HANDLE h[MAXIMUM_WAIT_OBJECTS];
+            DWORD n = freerdp_get_event_handles(ctx, h, ARRAYSIZE(h));
+            if (n == 0) { rc = fail("event handles"); break; }
+            WaitForMultipleObjects(n, h, FALSE, 100);
+            if (!freerdp_check_event_handles(ctx)) { rc = fail_dropped(ctx, "connection dropped"); break; }
+        }
+        if (rc == 0) rc = check_picture(ctx);
+        step = 4;
+    }
     uint64_t t0 = GetTickCount64(), stepT = t0, cmdsAtStep = 0;
     while (!freerdp_shall_disconnect_context(ctx) && step < 4) {
         HANDLE h[MAXIMUM_WAIT_OBJECTS];
@@ -301,27 +348,7 @@ int main(int argc, char **argv) {
         if (g_avcCmds) rc = fail("H.264 frames sent to a client without H.264");
         else if (!g_progCmds) rc = fail("no progressive frames");
         else if (g_cmdErrors) rc = fail("frames that did not decode");
-        /* Decoding without an error is not yet a picture: a desktop is neither
-         * one flat colour nor black. Sample the client's framebuffer. */
-        rdpGdi *gdi = ctx->gdi;
-        if (rc == 0 && gdi && gdi->primary_buffer && gdi->width > 0 && gdi->height > 0) {
-            uint64_t lit = 0, total = 0;
-            uint32_t first = 0;
-            bool varied = false;
-            for (INT32 y = 0; y < gdi->height; y += 8) {
-                const uint32_t *row = (const uint32_t *)(gdi->primary_buffer + (size_t)y * gdi->stride);
-                for (INT32 x = 0; x < gdi->width; x += 8) {
-                    uint32_t px = row[x] & 0x00FFFFFFu;
-                    if (total++ == 0) first = px;
-                    else if (px != first) varied = true;
-                    if (px) lit++;
-                }
-            }
-            printf("  picture: %ux%u, %llu%% of sampled pixels lit, %s\n", (unsigned)gdi->width,
-                   (unsigned)gdi->height, (unsigned long long)(total ? lit * 100 / total : 0),
-                   varied ? "varied" : "one flat colour");
-            if (!varied || lit == 0) rc = fail("decoded picture is blank");
-        }
+        if (rc == 0) rc = check_picture(ctx);
     }
     if (rc == 0 && g_expectHeartbeat && g_heartbeats < 3)
         rc = fail("fewer than 3 heartbeats from server");

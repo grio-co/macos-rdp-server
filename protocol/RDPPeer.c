@@ -4,6 +4,7 @@
 #include "protocol/RDPWebDAV.h"
 #include "protocol/RDPDrivePath.h"
 #include "protocol/RDPReconnect.h"
+#include "protocol/RDPLegacyGfx.h"
 #include "audio/AudioInput.h"
 
 #include <freerdp/freerdp.h>
@@ -386,6 +387,8 @@ static void context_free(freerdp_peer *peer, rdpContext *ctx) {
     }
     if (c->vcm)    { WTSCloseServer(c->vcm);                 c->vcm    = NULL; }
     rdp_fc_destroy(&c->fc);
+    for (int i = 0; i < RDP_MAX_MONITORS; i++)
+        if (c->legacyEnc[i]) { rdp_legacy_encoder_free((RDPLegacyEncoder *)c->legacyEnc[i]); c->legacyEnc[i] = NULL; }
     for (int i = 0; i < RDP_MAX_MONITORS; i++)
         if (c->prog[i]) { progressive_context_free((PROGRESSIVE_CONTEXT *)c->prog[i]); c->prog[i] = NULL; }
     pthread_mutex_destroy(&c->encLock);
@@ -905,6 +908,14 @@ static BOOL peer_post_connect(freerdp_peer *peer) {
      * Opening here fails with "WTSVirtualChannelOpenEx failed" and the client
      * gets no video (black screen). Create the context now; defer Open() to the
      * run loop, which opens it when drdynvc is ready. */
+    /* A client that did not announce the graphics pipeline (FreeRDP cleared the
+     * setting when it read the client's flags) gets the older graphics. This is
+     * the last moment to offer their codecs: the capability exchange follows. */
+    if (!freerdp_settings_get_bool(peer->context->settings, FreeRDP_SupportGraphicsPipeline)) {
+        ctx->legacyOutput = true;
+        rdp_legacy_prepare_settings(peer->context->settings);
+        rdp_info("client has no graphics pipeline — offering RemoteFX / bitmap updates");
+    }
     ctx->gfx = rdpgfx_server_context_new(ctx->vcm);
     if (!ctx->gfx) { rdp_error("rdpgfx_server_context_new failed"); return FALSE; }
     ctx->gfx->custom        = ctx;
@@ -1058,6 +1069,7 @@ static BOOL peer_suppress_output(rdpContext *context, BYTE allow,
             ctx->surfaceKeyframeSent[i]      = false;
             ctx->surfaceKeyframeRequested[i] = true;
         }
+        for (uint32_t i = 0; i < RDP_MAX_MONITORS; i++) ctx->legacyFullOwed[i] = true;
         if (ctx->callbacks.onKeyframeRequest)
             ctx->callbacks.onKeyframeRequest(ctx->callbacks.userdata, -1);
         pthread_mutex_unlock(&ctx->xportLock);
@@ -1080,6 +1092,7 @@ static BOOL peer_refresh_rect(rdpContext *context, BYTE count, const RECTANGLE_1
         ctx->surfaceKeyframeSent[i]      = false;
         ctx->surfaceKeyframeRequested[i] = true;
     }
+    for (uint32_t i = 0; i < RDP_MAX_MONITORS; i++) ctx->legacyFullOwed[i] = true;
     if (ctx->callbacks.onKeyframeRequest)
         ctx->callbacks.onKeyframeRequest(ctx->callbacks.userdata, -1);
     pthread_mutex_unlock(&ctx->xportLock);
@@ -1697,6 +1710,11 @@ bool rdp_peer_run_once(freerdp_peer *peer) {
      * xportLock, which we hold here. */
     if (ok && ctx->clip) rdp_clip_pump(ctx->clip);
 
+    /* Legacy output: the client's Frame Acknowledge PDUs land in ack_frame_id. */
+    if (ok && ctx->legacyAcks && peer->ack_frame_id != ctx->legacyAckSeen) {
+        ctx->legacyAckSeen = peer->ack_frame_id;
+        rdp_fc_on_ack(&ctx->fc, ctx->legacyAckSeen, 0, mono_ms());
+    }
     if (ok) peer_rtt_tick(peer);
     if (ok) peer_heartbeat_tick(peer);
 
@@ -1800,6 +1818,16 @@ uint32_t rdp_peer_set_layout(freerdp_peer *peer, const RDPMonitorLayout *layout)
         gfx_rebuild_surfaces_locked(ctx);
     else
         ctx->surfaceCount = 0;   /* built when the client's GFX caps arrive */
+    if (ctx->legacyOutput) {
+        /* No surfaces to build: the client's desktop is the canvas. */
+        for (uint32_t i = 0; i < RDP_MAX_MONITORS; i++) ctx->legacyFullOwed[i] = true;
+        ctx->legacyAcks = rdp_legacy_has_frame_acks(s);
+        ctx->legacyAckSeen = peer->ack_frame_id;
+        rdp_fc_reset(&ctx->fc);
+        rdp_info("legacy output ready: %ux%u desktop, %u monitor(s), %s%s", l.desktopWidth,
+                 l.desktopHeight, l.count, rdp_legacy_codec_name(s),
+                 ctx->legacyAcks ? ", frame acknowledgements" : "");
+    }
     pthread_mutex_unlock(&ctx->xportLock);
     return epoch;
 }
@@ -1825,7 +1853,7 @@ bool rdp_peer_gfx_wants_raw(freerdp_peer *peer) {
     if (!peer || !peer->context) return false;
     RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
     pthread_mutex_lock(&ctx->xportLock);
-    bool raw = ctx->gfxReady && ctx->gfxSoftware;
+    bool raw = (ctx->gfxReady && ctx->gfxSoftware) || (ctx->legacyOutput && ctx->layoutSet);
     pthread_mutex_unlock(&ctx->xportLock);
     return raw;
 }
@@ -1843,6 +1871,71 @@ static bool raw_frame_wanted_locked(RDPPeerContext *ctx, uint32_t epoch, uint32_
     return true;
 }
 
+/* Without frame acknowledgements nothing says how far behind the client is;
+ * the socket's own back-pressure is the only brake, so do not feed it faster
+ * than this. */
+#define RDP_LEGACY_MIN_INTERVAL_MS 66   /* 15 fps */
+
+/* A frame for a client without the graphics pipeline. Encoding and writing
+ * happen together, under both locks (encLock first). */
+static bool legacy_send_frame(freerdp_peer *peer, uint32_t epoch, uint32_t monitorIndex,
+                              const uint8_t *bgra, uint32_t stride,
+                              uint32_t width, uint32_t height,
+                              uint16_t dirtyX, uint16_t dirtyY,
+                              uint16_t dirtyW, uint16_t dirtyH) {
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    bool ok = true;
+    pthread_mutex_lock(&ctx->encLock);
+    pthread_mutex_lock(&ctx->xportLock);
+    if (!ctx->activated || !ctx->layoutSet || ctx->outputSuppressed ||
+        epoch != ctx->layoutEpoch || monitorIndex >= ctx->layout.count)
+        goto out;
+    const RDPMonitor *mon = &ctx->layout.monitors[monitorIndex];
+    if (width != mon->width || height != mon->height) goto out;
+
+    uint64_t now = mono_ms();
+    if (!ctx->legacyAcks && ctx->legacySentMs[monitorIndex] &&
+        now - ctx->legacySentMs[monitorIndex] < RDP_LEGACY_MIN_INTERVAL_MS) {
+        ctx->legacyFullOwed[monitorIndex] = true;    /* this change is not lost */
+        goto out;
+    }
+
+    RECTANGLE_16 rect = { 0, 0, (UINT16)width, (UINT16)height };
+    bool full = ctx->legacyFullOwed[monitorIndex] || dirtyW == 0 || dirtyH == 0 ||
+                dirtyX >= width || dirtyY >= height;
+    if (!full) {
+        uint32_t right = (uint32_t)dirtyX + dirtyW, bottom = (uint32_t)dirtyY + dirtyH;
+        rect.left   = dirtyX;
+        rect.top    = dirtyY;
+        rect.right  = (UINT16)(right  > width  ? width  : right);
+        rect.bottom = (UINT16)(bottom > height ? height : bottom);
+    }
+
+    RDPLegacyEncoder *enc = (RDPLegacyEncoder *)ctx->legacyEnc[monitorIndex];
+    if (!enc) {
+        enc = rdp_legacy_encoder_new();
+        ctx->legacyEnc[monitorIndex] = enc;
+        if (!enc) { ok = false; goto out; }
+    }
+    uint32_t fid = ++ctx->frameId;
+    ok = rdp_legacy_send(enc, peer->context, bgra, stride, width, height, mon->x, mon->y,
+                         &rect, fid);
+    if (ok) {
+        ctx->legacyFullOwed[monitorIndex] = false;
+        ctx->legacySentMs[monitorIndex]   = now;
+        if (ctx->legacyAcks) rdp_fc_on_send(&ctx->fc, fid, now);
+        rdp_debug("sent legacy frame: monitor %u region=(%u,%u)-(%u,%u)", monitorIndex,
+                  rect.left, rect.top, rect.right, rect.bottom);
+    } else {
+        /* Usually the connection closing under a frame; the run loop reports that. */
+        rdp_verbose("legacy frame could not be sent");
+    }
+out:
+    pthread_mutex_unlock(&ctx->xportLock);
+    pthread_mutex_unlock(&ctx->encLock);
+    return ok;
+}
+
 bool rdp_peer_send_raw_frame(freerdp_peer *peer,
                              uint32_t epoch, uint32_t monitorIndex,
                              const uint8_t *bgra, uint32_t stride,
@@ -1854,6 +1947,9 @@ bool rdp_peer_send_raw_frame(freerdp_peer *peer,
         stride < width * 4u)
         return false;
     RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    if (ctx->legacyOutput)
+        return legacy_send_frame(peer, epoch, monitorIndex, bgra, stride, width, height,
+                                 dirtyX, dirtyY, dirtyW, dirtyH);
 
     bool full = false;
     pthread_mutex_lock(&ctx->xportLock);

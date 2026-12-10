@@ -10,6 +10,7 @@
 #import "display/FrameEncoder.h"
 #import "display/CursorCapture.h"
 #import "input/InputInjector.h"
+#import "input/KeyboardLayout.h"
 #import "input/ClipboardSync.h"
 #import "audio/AudioCapture.h"
 #import "audio/AudioRedirect.h"
@@ -121,6 +122,7 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
 @property (nonatomic, strong) DisplayArrangement *arrangement;
 @property (nonatomic, strong) DisplayControl  *displayControl;
 @property (nonatomic, strong) InputInjector   *injector;
+@property (nonatomic, strong) KeyboardLayoutSwitcher *keyboardLayout;
 @property (nonatomic, strong) ClipboardSync   *clipboard;
 @property (nonatomic, strong) AudioCapture    *audio;
 @property (nonatomic, strong) RDPAudioSink    *audioSink;
@@ -492,6 +494,11 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
         return;
     }
 
+    /* Scan codes are key positions: select the Mac layout that matches the
+     * client's, as a Windows host loads the client's layout for the session. */
+    _keyboardLayout = [[KeyboardLayoutSwitcher alloc] init];
+    [_keyboardLayout applyClientLayout:rdp_peer_get_keyboard_layout(_peer)];
+
     /* Wake the Mac + keep it awake for the whole session (replaces caffeinate),
      * and privacy-dim the BUILT-IN panel (brightness -> 0) so a bystander can't
      * watch the remote session. The session's virtual displays are never dimmed.
@@ -827,6 +834,7 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     }
     rdp_verbose("tearing down session for %s", _address.UTF8String);
     [_injector releaseAll];   /* never leave Cmd or a mouse button held */
+    [_keyboardLayout restore];
     [_cursor stop];
     NSArray<RDPMonitorPipeline *> *pipes = [self pipelineSnapshot];
     for (RDPMonitorPipeline *p in pipes) [p.capture stop];

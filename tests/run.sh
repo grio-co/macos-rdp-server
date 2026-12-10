@@ -68,6 +68,10 @@ clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_netstats.c" \
     "$ROOT/protocol/RDPNetStats.c" -o "$OUT/test_netstats"
 "$OUT/test_netstats"
 
+clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_keyboard_layout.c" \
+    "$ROOT/input/KeyboardLayoutMap.c" -o "$OUT/test_keyboard_layout"
+"$OUT/test_keyboard_layout"
+
 clang -std=gnu11 -O1 -g "${WARN[@]}" -I"$ROOT" "$ROOT/tests/test_ima.c" \
     "$ROOT/audio/ImaAdpcm.c" -lm -o "$OUT/test_ima"
 "$OUT/test_ima"

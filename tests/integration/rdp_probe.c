@@ -159,6 +159,11 @@ static bool send_layout(const DISPLAY_CONTROL_MONITOR_LAYOUT *m, UINT32 n) {
 }
 
 static int fail(const char *what) { printf("FAIL: %s\n", what); return 1; }
+/* A dropped connection, with the reason the server gave (Set Error Info), if any. */
+static int fail_dropped(rdpContext *ctx, const char *what) {
+    printf("FAIL: %s (error info 0x%08x)\n", what, (unsigned)freerdp_error_info(ctx->instance));
+    return 1;
+}
 
 int main(int argc, char **argv) {
     UINT32 expectMonitors = 2;
@@ -219,7 +224,7 @@ int main(int argc, char **argv) {
         DWORD n = freerdp_get_event_handles(ctx, h, ARRAYSIZE(h));
         if (n == 0) { rc = fail("event handles"); break; }
         WaitForMultipleObjects(n, h, FALSE, 100);
-        if (!freerdp_check_event_handles(ctx)) { rc = fail("connection dropped"); break; }
+        if (!freerdp_check_event_handles(ctx)) { rc = fail_dropped(ctx, "connection dropped"); break; }
         uint64_t now = GetTickCount64();
         if (step == 0) {
             if (g_resets >= 1 && g_caps && now - stepT > 2000) {
@@ -281,7 +286,7 @@ int main(int argc, char **argv) {
                     DWORD n = freerdp_get_event_handles(ctx, h, ARRAYSIZE(h));
                     if (n == 0) { rc = fail("event handles"); break; }
                     WaitForMultipleObjects(n, h, FALSE, 100);
-                    if (!freerdp_check_event_handles(ctx)) { rc = fail("connection dropped after reconnect"); break; }
+                    if (!freerdp_check_event_handles(ctx)) { rc = fail_dropped(ctx, "connection dropped after reconnect"); break; }
                     if (GetTickCount64() - t5 > 15000) { rc = fail("no ResetGraphics after reconnect"); break; }
                 }
                 if (rc == 0)
@@ -297,7 +302,7 @@ int main(int argc, char **argv) {
         DWORD n = freerdp_get_event_handles(ctx, h, ARRAYSIZE(h));
         if (n == 0) { rc = fail("event handles"); break; }
         WaitForMultipleObjects(n, h, FALSE, 100);
-        if (!freerdp_check_event_handles(ctx)) { rc = fail("connection dropped while holding"); break; }
+        if (!freerdp_check_event_handles(ctx)) { rc = fail_dropped(ctx, "connection dropped while holding"); break; }
     }
     freerdp_disconnect(ctx->instance);
     freerdp_client_context_free(ctx);

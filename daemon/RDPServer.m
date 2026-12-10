@@ -426,7 +426,7 @@ static NSString *client_address_string(const struct sockaddr_storage *ss) {
         if (same_user(previous.authenticatedUser, user))
             [previous disconnectForHandover];
         else
-            [previous disconnect];
+            [previous disconnectSuperseded];
         if (![previous waitForTeardown:10.0])
             rdp_error("TAKEOVER: previous session %s did not tear down in time — "
                       "proceeding anyway (display may briefly conflict)",

@@ -350,6 +350,22 @@ bool rdp_peer_get_reconnect_cookie(freerdp_peer *peer, uint32_t *logonId,
                                    uint8_t verifier[16], uint8_t clientRandom[32]);
 bool rdp_peer_connection_lost(freerdp_peer *peer);
 
+/* Why the server is ending a session (MS-RDPBCGR 2.2.5.1.1 Set Error Info PDU
+ * codes). The client shows the matching message, and — the point — does not
+ * treat the closed connection as a network drop to reconnect from. */
+typedef enum {
+    RDPCloseIdleTimeout     = 0x00000003,  /* ERRINFO_IDLE_TIMEOUT */
+    RDPCloseOtherConnection = 0x00000005,  /* ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION */
+    RDPCloseDenied          = 0x00000007,  /* ERRINFO_SERVER_DENIED_CONNECTION */
+    RDPCloseNotAllowed      = 0x00000009,  /* ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES */
+} RDPCloseReason;
+
+/* Tell the client why, then close the RDP connection in order (Deactivate All,
+ * Set Error Info, Disconnect Provider Ultimatum). For an activated peer whose
+ * connection is still up; a no-op before activation. The peer must not be run
+ * afterwards — destroy it. Holds xportLock. */
+void rdp_peer_close(freerdp_peer *peer, RDPCloseReason reason);
+
 /* Round-trip time to the client in ms, measured by continuous network
  * auto-detect (RDP_NET_AUTODETECT, on by default; needs a client that supports
  * it). Returns false until there is a measurement. Any thread. */

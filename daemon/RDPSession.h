@@ -89,6 +89,10 @@ typedef NS_ENUM(NSInteger, RDPSessionState) {
  * connection: its displays are kept (parked) for that connection to adopt. */
 - (void)disconnectForHandover;
 
+/* Like -disconnect, for a session a different user is taking over: the client
+ * is told another connection replaced it, so it does not reconnect. */
+- (void)disconnectSuperseded;
+
 /* Short name of the authenticated account; nil until authenticated. */
 @property (atomic, readonly, nullable) NSString *authenticatedUser;
 /* Logon id of the reconnect cookie issued to this session; 0 = none. */

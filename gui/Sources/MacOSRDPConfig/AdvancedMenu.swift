@@ -51,6 +51,13 @@ final class AdvancedMenu: NSObject {
                options: [("Never (default)", nil), ("5 minutes", "5"), ("15 minutes", "15"),
                          ("30 minutes", "30"), ("1 hour", "60"), ("2 hours", "120")],
                note: nil),
+        Choice(key: "RDP_RECONNECT_GRACE_SEC", title: "Keep a dropped session for",
+               options: [("1 minute (default)", nil), ("Off", "0"), ("30 seconds", "30"),
+                         ("1 minute", "60"), ("5 minutes", "300"), ("15 minutes", "900")],
+               note: nil),
+    ]
+    static let performanceToggles: [Toggle] = [
+        Toggle(key: "RDP_NET_AUTODETECT", title: "Measure the connection (quality indicator in the client)", defaultOn: true),
     ]
     /// Written by the GUI only; the daemon side is added in parallel work.
     static let performanceChoices: [Choice] = [
@@ -78,7 +85,7 @@ final class AdvancedMenu: NSObject {
         addSection("Display", toggles: Self.displayToggles, choices: Self.displayChoices, to: menu)
         addSection("Security", toggles: Self.securityToggles, choices: Self.securityChoices, to: menu)
         addSection("Session", toggles: [], choices: Self.sessionChoices, to: menu)
-        addSection("Performance", toggles: [], choices: Self.performanceChoices, to: menu)
+        addSection("Performance", toggles: Self.performanceToggles, choices: Self.performanceChoices, to: menu)
     }
 
     private func addSection(_ name: String, toggles: [Toggle], choices: [Choice], to menu: NSMenu) {

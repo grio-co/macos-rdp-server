@@ -1102,6 +1102,20 @@ static void peer_rtt_tick(freerdp_peer *peer) {
         rdp_verbose("network: RTT request could not be sent");
 }
 
+void rdp_peer_close(freerdp_peer *peer, RDPCloseReason reason) {
+    if (!peer || !peer->context) return;
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    if (!ctx->activated) return;       /* no share yet: a data PDU cannot be sent */
+    pthread_mutex_lock(&ctx->xportLock);
+    freerdp_set_error_info(peer->context->rdp, (UINT32)reason);
+    BOOL ok = peer->Close ? peer->Close(peer) : FALSE;
+    pthread_mutex_unlock(&ctx->xportLock);
+    rdp_verbose("closed with reason 0x%08x%s%s", (unsigned)reason,
+                freerdp_settings_get_bool(peer->context->settings, FreeRDP_SupportErrorInfoPdu)
+                    ? "" : " (client takes no error info)",
+                ok ? "" : " — close sequence could not be sent");
+}
+
 bool rdp_peer_get_rtt(freerdp_peer *peer, uint32_t *baseMs, uint32_t *averageMs) {
     if (!peer || !peer->context) return false;
     RDPPeerContext *ctx = (RDPPeerContext *)peer->context;

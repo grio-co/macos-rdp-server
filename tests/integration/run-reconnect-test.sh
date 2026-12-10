@@ -55,6 +55,8 @@ BRC=$?
 grep -q "handing 127.0.0.1's session over" "$LOG" || fail "the first session was not handed over"
 wait "$APID" 2>/dev/null; APID=
 grep -q "connection dropped" "$DIR/probe-a.out" || fail "the first connection was not closed"
+# ... and was told why, so a real client does not reconnect and take the session back.
+grep -q "error info 0x00000005" "$DIR/probe-a.out" || fail "the first connection was not told another connection replaced it"
 
 if [[ $VD -eq 1 ]]; then
     grep -q "superseded — keeping" "$LOG" || fail "handover did not keep the displays"

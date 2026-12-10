@@ -107,6 +107,9 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
     uint32_t _rateScale;               /* permille of bitrate_for(); session queue */
     /* Reconnection. Session queue only, except _handover (any thread). */
     _Atomic bool _handover;            /* ended so the same user's new connection takes over */
+    /* RDPCloseReason to give the client when the server ends the session; 0 =
+     * none (the client left, or the daemon is stopping). Any thread. */
+    _Atomic uint32_t _closeReason;
     BOOL _connectionLost;              /* the peer loop ended on a dead connection */
     BOOL _mediaStarted;                /* displays, capture and input are up */
     RDPParkedDisplays *_adopted;       /* a dropped session's displays, until startMedia */
@@ -240,6 +243,7 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
             rdp_info("idle timeout (%d min without input) — disconnecting %s",
                      (int)([SecurityPolicy idleTimeoutSeconds] / 60), _address.UTF8String);
             _sec.endReason = @"idle timeout";
+            atomic_store(&_closeReason, RDPCloseIdleTimeout);
             break;
         }
         /* The client resized its window or changed monitors (MS-RDPEDISP). */
@@ -272,6 +276,11 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
                                                             FreeRDP_SelectedProtocol) : 0;
     [_sec finishWithSelectedProtocol:selProto
                          serverEnded:(_sessionState == RDPSessionStateDisconnecting)];
+    /* Ended by the server for a reason the client should know (and must not
+     * mistake for a network drop it reconnects from): say so, then close. */
+    uint32_t closeReason = atomic_load(&_closeReason);
+    if (closeReason && _peer && !_connectionLost)
+        rdp_peer_close(_peer, (RDPCloseReason)closeReason);
     [self teardown];
 }
 
@@ -411,6 +420,10 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     if (![_sec authenticateWithUser:user password:pass domain:domain]) {
         rdp_error("authentication FAILED for %s (user='%s') — rejecting connection",
                   _address.UTF8String, user.length ? user.UTF8String : "(none)");
+        /* Told to the client so it shows "denied" instead of retrying the same
+         * password (each retry counts towards the lockout). */
+        atomic_store(&_closeReason, [_sec.endReason isEqualToString:@"user not allowed"]
+                                        ? RDPCloseNotAllowed : RDPCloseDenied);
         _sessionState = RDPSessionStateDisconnecting;
         return NO;  /* peer loop sees Disconnecting and exits → teardown, no display */
     }
@@ -431,6 +444,7 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     if ([self.delegate respondsToSelector:@selector(sessionDidAuthenticateAndRequestActivation:)]) {
         if (![self.delegate sessionDidAuthenticateAndRequestActivation:self]) {
             rdp_info("activation refused for %s — aborting session", _address.UTF8String);
+            atomic_store(&_closeReason, RDPCloseOtherConnection);
             _sessionState = RDPSessionStateDisconnecting;
             return NO;
         }
@@ -745,6 +759,15 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
 - (void)disconnectForHandover {
     rdp_info("handing %s's session over to its new connection", _address.UTF8String);
     atomic_store(&_handover, true);          /* before the state: teardown reads it */
+    /* If the old connection is in fact alive (the user sat down at another
+     * machine), its client must not reconnect and take the session back. */
+    atomic_store(&_closeReason, RDPCloseOtherConnection);
+    _sessionState = RDPSessionStateDisconnecting;
+}
+
+- (void)disconnectSuperseded {
+    rdp_info("disconnecting %s: another connection takes over", _address.UTF8String);
+    atomic_store(&_closeReason, RDPCloseOtherConnection);
     _sessionState = RDPSessionStateDisconnecting;
 }
 

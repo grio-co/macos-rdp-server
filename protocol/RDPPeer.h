@@ -159,6 +159,17 @@ struct rdp_peer_context {
     bool                 gfxOpened;  /* GFX DVC Open() succeeded (drdynvc ready) */
     bool                 dispOpened; /* DISP DVC Open() succeeded (drdynvc ready) */
     bool                 gfxReady;   /* client sent GFX caps; surfaces mapped */
+    /* The client cannot decode H.264 (or RDP_GFX_CODEC=progressive): frames go
+     * out RemoteFX-progressive encoded from raw pixels instead. Set with
+     * gfxReady, under xportLock. */
+    bool                 gfxSoftware;
+    /* Software encoder state, one per monitor. encLock guards it and is held
+     * from encoding to queueing (the encoded bytes live in the context);
+     * always taken BEFORE xportLock. progEpoch is the layout a context was
+     * made for. */
+    pthread_mutex_t      encLock;
+    void                *prog[RDP_MAX_MONITORS];       /* PROGRESSIVE_CONTEXT * */
+    uint32_t             progEpoch[RDP_MAX_MONITORS];
     bool                 outputSuppressed; /* client minimized: Suppress Output PDU -> pause sends */
     bool                 activated;
     bool                 channelsStarted; /* static-channel hellos sent (first activation) */
@@ -289,6 +300,30 @@ bool rdp_peer_send_h264_frame(freerdp_peer *peer,
                                bool isKeyFrame,
                                uint16_t dirtyX, uint16_t dirtyY,
                                uint16_t dirtyW, uint16_t dirtyH);
+
+/* true once the client's graphics capabilities are known AND it cannot decode
+ * H.264: the session must then hand captured pixels to rdp_peer_send_raw_frame
+ * instead of the H.264 encoder. Any thread. */
+bool rdp_peer_gfx_wants_raw(freerdp_peer *peer);
+
+/*
+ * Send a captured frame to a client without H.264: RemoteFX progressive
+ * (MS-RDPEGFX CAPROGRESSIVE), encoded here in software from the raw pixels.
+ *
+ * bgra/stride: the whole monitor picture, 32-bit BGRX, top-down, width x height
+ * (must match the monitor); only valid during the call. dirty*: what changed,
+ * in pixels; the whole picture is sent when it is empty or the client is owed a
+ * full repaint (new surface, refresh request, window restored).
+ *
+ * Encodes on the calling thread (a few ms to tens of ms for a large change).
+ * Returns false only on an encoder or transport error.
+ */
+bool rdp_peer_send_raw_frame(freerdp_peer *peer,
+                             uint32_t epoch, uint32_t monitorIndex,
+                             const uint8_t *bgra, uint32_t stride,
+                             uint32_t width, uint32_t height,
+                             uint16_t dirtyX, uint16_t dirtyY,
+                             uint16_t dirtyW, uint16_t dirtyH);
 
 /* Flow control (see RDPFlowControl.h). can_send is called by capture BEFORE
  * encoding; false = skip this frame. Safe from any thread, takes no xportLock. */

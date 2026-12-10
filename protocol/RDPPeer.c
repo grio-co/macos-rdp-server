@@ -1072,10 +1072,13 @@ static BOOL peer_rtt_response(rdpAutoDetect *autodetect, RDP_TRANSPORT_TYPE tran
     if (!rdp_rtt_on_response(&ctx->rtt, sequenceNumber, GetTickCount64(), &report))
         return TRUE;                 /* connect-time probe, or a late answer */
     if (!report || !autodetect->NetworkCharacteristicsResult) return TRUE;
+    uint32_t kbps = rdp_bw_estimate(&ctx->bw);
     rdpNetworkCharacteristicsResult result = {
-        .type       = RDP_NETCHAR_RESULT_TYPE_BASE_RTT_AVG_RTT,
+        .type       = kbps ? RDP_NETCHAR_RESULT_TYPE_BASE_RTT_BW_AVG_RTT
+                           : RDP_NETCHAR_RESULT_TYPE_BASE_RTT_AVG_RTT,
         .baseRTT    = rdp_rtt_base(&ctx->rtt),
         .averageRTT = rdp_rtt_average(&ctx->rtt),
+        .bandwidth  = kbps,
     };
     if (!autodetect->NetworkCharacteristicsResult(autodetect, transport, sequenceNumber, &result))
         rdp_verbose("network: result could not be sent");
@@ -1084,10 +1087,66 @@ static BOOL peer_rtt_response(rdpAutoDetect *autodetect, RDP_TRANSPORT_TYPE tran
         rdp_info("network: round trip %u ms (base %u ms) — reported to the client",
                  result.averageRTT, result.baseRTT);
     } else {
-        rdp_verbose("network: round trip %u ms (base %u ms, %llu lost)", result.averageRTT,
-                    result.baseRTT, (unsigned long long)ctx->rtt.lost);
+        rdp_verbose("network: round trip %u ms (base %u ms, %llu lost), bandwidth %u kbit/s",
+                    result.averageRTT, result.baseRTT, (unsigned long long)ctx->rtt.lost, kbps);
     }
     return TRUE;
+}
+
+/* Bandwidth Measure Results, on the run loop (xportLock held). */
+static BOOL peer_bw_results(rdpAutoDetect *autodetect, RDP_TRANSPORT_TYPE transport,
+                            UINT16 sequenceNumber, UINT16 responseType, UINT32 timeDelta,
+                            UINT32 byteCount) {
+    (void)transport; (void)responseType;
+    RDPPeerContext *ctx = (RDPPeerContext *)autodetect->context;
+    uint32_t before = rdp_bw_estimate(&ctx->bw);
+    if (!rdp_bw_on_result(&ctx->bw, sequenceNumber, timeDelta, byteCount)) return TRUE;
+    uint32_t now = rdp_bw_estimate(&ctx->bw);
+    if (before == 0)
+        rdp_info("network: bandwidth about %u kbit/s (%u bytes in %u ms)", now, byteCount,
+                 timeDelta);
+    else
+        rdp_verbose("network: bandwidth sample %u bytes in %u ms — estimate %u kbit/s",
+                    byteCount, timeDelta, now);
+    return TRUE;
+}
+
+/* Frame send path, xportLock held, before a frame of `len` bytes is queued:
+ * bracket it with Bandwidth Measure Start / Stop when one is due. Start goes
+ * out now; the frame itself is only queued here and written by the run loop,
+ * which sends Stop right after that write (peer_bw_stop_if_due). */
+static void peer_bw_begin_if_due(freerdp_peer *peer, size_t len) {
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    rdpAutoDetect *ad = peer->context->autodetect;
+    if (ctx->bwStopDue || !ad || !ad->BandwidthMeasureStart || !ad->BandwidthMeasureStop) return;
+    if (!freerdp_settings_get_bool(peer->context->settings, FreeRDP_NetworkAutoDetect)) return;
+    uint16_t seq = 0;
+    if (!rdp_bw_begin(&ctx->bw, GetTickCount64(), len > UINT32_MAX ? UINT32_MAX : (uint32_t)len,
+                      &seq))
+        return;
+    if (ad->BandwidthMeasureStart(ad, RDP_TRANSPORT_TCP, seq)) {
+        ctx->bwStopDue = true;
+        ctx->bwStopSeq = seq;
+    }
+}
+
+/* Run loop, xportLock held, right after the channel queue was written out. */
+static void peer_bw_stop_if_due(freerdp_peer *peer) {
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    rdpAutoDetect *ad = peer->context->autodetect;
+    if (!ctx->bwStopDue || !ad || !ad->BandwidthMeasureStop) return;
+    ctx->bwStopDue = false;
+    if (!ad->BandwidthMeasureStop(ad, RDP_TRANSPORT_TCP, ctx->bwStopSeq, 0))
+        rdp_verbose("network: bandwidth stop could not be sent");
+}
+
+uint32_t rdp_peer_get_bandwidth(freerdp_peer *peer) {
+    if (!peer || !peer->context) return 0;
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    pthread_mutex_lock(&ctx->xportLock);
+    uint32_t kbps = rdp_bw_estimate(&ctx->bw);
+    pthread_mutex_unlock(&ctx->xportLock);
+    return kbps;
 }
 
 /* Run loop, xportLock held: send the next RTT Measure Request when it is due. */
@@ -1402,8 +1461,11 @@ freerdp_peer *rdp_peer_create(int fd, const RDPPeerCallbacks *callbacks) {
     peer->context->update->SuppressOutput = peer_suppress_output;
     peer->context->update->RefreshRect    = peer_refresh_rect;
     rdp_rtt_init(&ctx->rtt);
-    if (peer->context->autodetect)
-        peer->context->autodetect->RTTMeasureResponse = peer_rtt_response;
+    rdp_bw_init(&ctx->bw);
+    if (peer->context->autodetect) {
+        peer->context->autodetect->RTTMeasureResponse      = peer_rtt_response;
+        peer->context->autodetect->BandwidthMeasureResults = peer_bw_results;
+    }
 
     /* Input is on rdpContext, not on freerdp_peer in 3.x. */
     peer->context->input->KeyboardEvent        = peer_keyboard;
@@ -1508,6 +1570,9 @@ bool rdp_peer_run_once(freerdp_peer *peer) {
             rdp_error("VCM check failed");
             ok = false;
         }
+        /* The queue (with the frame a bandwidth measurement brackets) is on
+         * the wire now: close the measurement. */
+        if (ok) peer_bw_stop_if_due(peer);
     }
 
     /* drdynvc is started from inside the VCM check, which the event above runs
@@ -1807,6 +1872,7 @@ bool rdp_peer_send_h264_frame(freerdp_peer *peer,
     RDPGFX_START_FRAME_PDU startFrame = { .frameId = fid };
     RDPGFX_END_FRAME_PDU   endFrame   = { .frameId = fid };
 
+    peer_bw_begin_if_due(peer, len);
     UINT rc = ctx->gfx->SurfaceFrameCommand(ctx->gfx, &cmd, &startFrame, &endFrame);
     if (rc == CHANNEL_RC_OK) rdp_fc_on_send(&ctx->fc, fid, mono_ms());
     if (rc != CHANNEL_RC_OK) {

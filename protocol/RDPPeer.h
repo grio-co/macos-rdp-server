@@ -166,6 +166,9 @@ struct rdp_peer_context {
     /* Continuous network auto-detect (protocol/RDPNetStats.h). Run loop only,
      * under xportLock. */
     RDPRttStats          rtt;
+    RDPBwStats           bw;
+    bool                 bwStopDue;       /* Start sent; Stop goes out after the next flush */
+    uint16_t             bwStopSeq;
     bool                 rttReported;     /* first result logged */
     bool                 gfxOutputReady;  /* first ResetGraphics + surfaces sent */
     bool                 audioReady; /* set by rdpsnd Activated callback */
@@ -374,6 +377,9 @@ uint32_t rdp_peer_get_keyboard_layout(freerdp_peer *peer);
  * auto-detect (RDP_NET_AUTODETECT, on by default; needs a client that supports
  * it). Returns false until there is a measurement. Any thread. */
 bool rdp_peer_get_rtt(freerdp_peer *peer, uint32_t *baseMs, uint32_t *averageMs);
+/* Estimated bandwidth to the client in kbit/s from the same mechanism; 0 until
+ * a large frame has been measured. Any thread. */
+uint32_t rdp_peer_get_bandwidth(freerdp_peer *peer);
 
 /*
  * RDPDR (drive redirection) channel support.

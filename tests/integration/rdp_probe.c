@@ -1,9 +1,11 @@
 /*
  * rdp_probe — headless RDP client that exercises the server's display protocol:
  * GFX ResetGraphics / CreateSurface / MapSurfaceToOutput, the DISP caps, and two
- * live layout changes (a resize, then a two-monitor layout).
+ * live layout changes (a resize, then a two-monitor layout). With --reconnect it
+ * then drops the connection without saying goodbye and reconnects with the
+ * auto-reconnect cookie the server issued.
  *
- *   rdp_probe [--expect-monitors N] -- <FreeRDP client args, e.g. /v:127.0.0.1:33899 ...>
+ *   rdp_probe [--expect-monitors N] [--reconnect] -- <FreeRDP client args, e.g. /v:127.0.0.1:33899 ...>
  *
  * Exit status 0 when every step was observed. Built against Homebrew FreeRDP's
  * client libraries by tests/integration/build-probe.sh; driven by
@@ -68,6 +70,7 @@ static UINT32 g_slowMs, g_stallMs;
  * --hold-until: end the hold early once this file exists. */
 static UINT32 g_holdMs;
 static const char *g_holdUntil;
+static bool g_reconnect;
 static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {
     g_cmds++;
     if (g_stallMs && g_cmds == 30) {
@@ -151,6 +154,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--stall-ms") == 0 && i + 1 < argc) g_stallMs = (UINT32)atoi(argv[++i]);
         else if (strcmp(argv[i], "--hold-ms") == 0 && i + 1 < argc) g_holdMs = (UINT32)atoi(argv[++i]);
         else if (strcmp(argv[i], "--hold-until") == 0 && i + 1 < argc) g_holdUntil = argv[++i];
+        else if (strcmp(argv[i], "--reconnect") == 0) g_reconnect = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
     }
     if (sep < 0) { fprintf(stderr, "usage: %s [--expect-monitors N] [--hold-ms N [--hold-until FILE]] -- <client args>\n", argv[0]); return 2; }
@@ -231,6 +235,37 @@ int main(int argc, char **argv) {
         }
     }
     if (step < 4 && rc == 0) rc = fail("disconnected early");
+
+    /* Auto-reconnect (MS-RDPBCGR 5.5): freerdp_reconnect() closes the transport
+     * without a Disconnect Provider Ultimatum — to the server, a lost connection
+     * — and connects again; the Client Info PDU then carries the cookie. */
+    if (g_reconnect && rc == 0) {
+        const ARC_SC_PRIVATE_PACKET *arc = (const ARC_SC_PRIVATE_PACKET *)
+            freerdp_settings_get_pointer(s, FreeRDP_ServerAutoReconnectCookie);
+        if (!arc || arc->cbLen != 28) {
+            rc = fail("no auto-reconnect cookie from server");
+        } else {
+            printf("step 5: drop the connection, reconnect with the cookie (logon id %u)\n",
+                   arc->logonId);
+            int resets0 = g_resets;
+            uint64_t cmds0 = g_cmds, t5 = GetTickCount64();
+            if (!freerdp_reconnect(ctx->instance)) {
+                rc = fail("reconnect");
+            } else {
+                while (rc == 0 && g_resets == resets0) {
+                    HANDLE h[MAXIMUM_WAIT_OBJECTS];
+                    DWORD n = freerdp_get_event_handles(ctx, h, ARRAYSIZE(h));
+                    if (n == 0) { rc = fail("event handles"); break; }
+                    WaitForMultipleObjects(n, h, FALSE, 100);
+                    if (!freerdp_check_event_handles(ctx)) { rc = fail("connection dropped after reconnect"); break; }
+                    if (GetTickCount64() - t5 > 15000) { rc = fail("no ResetGraphics after reconnect"); break; }
+                }
+                if (rc == 0)
+                    printf("  reconnected: %ux%u, %llu frame(s) since\n", g_w, g_h,
+                           (unsigned long long)(g_cmds - cmds0));
+            }
+        }
+    }
     for (uint64_t end = GetTickCount64() + g_holdMs; rc == 0 && GetTickCount64() < end &&
          !freerdp_shall_disconnect_context(ctx);) {
         if (g_holdUntil && access(g_holdUntil, F_OK) == 0) break;

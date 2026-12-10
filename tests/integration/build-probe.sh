@@ -5,7 +5,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FRDP="$(brew --prefix freerdp)"
-OUT="$ROOT/build/probe"; mkdir -p "$OUT"
+OUT="${RDP_PROBE_DIR:-$ROOT/build/probe}"; mkdir -p "$OUT"
 clang -O1 -Wall -Wextra -Wno-unused-parameter \
     -I"$FRDP/include/freerdp3" -I"$FRDP/include/winpr3" \
     "$ROOT/tests/integration/rdp_probe.c" -L"$FRDP/lib" \

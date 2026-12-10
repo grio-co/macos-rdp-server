@@ -98,6 +98,7 @@ add_executable(macos-rdp-daemon
     daemon/FileProvider/RDPFileProvider.m
     protocol/RDPPeer.c
     protocol/RDPFlowControl.c
+    protocol/RDPReconnect.c
     protocol/RDPClipboard.c
     protocol/RDPClipboardCodec.c
     protocol/RDPClipboardFiles.c

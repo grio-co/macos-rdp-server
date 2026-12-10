@@ -10,6 +10,7 @@
 #define RDP_LOG_COMPONENT "server"
 #include "logging/RDPLog.h"
 #include <stdatomic.h>
+#include "protocol/RDPReconnect.h"
 
 @interface RDPServer () <RDPSessionDelegate>
 /* One listen socket per bound address (dual-stack "::" = 1; "localhost" = 2). */
@@ -23,6 +24,14 @@
  * @synchronized(self) along with `sessions`. A new client that authenticates
  * supersedes whatever is here. */
 @property (nonatomic, strong, nullable) RDPSession *activeSession;
+/* Reconnection: the displays of a session whose connection dropped, held for
+ * the grace period (RDP_RECONNECT_GRACE_SEC). Guarded by @synchronized(self).
+ * parkGeneration tells a grace timer whether what it was armed for is still
+ * what is parked. Everything that destroys parked displays runs on parkQueue,
+ * so a session about to build displays can wait for it to finish. */
+@property (nonatomic, strong, nullable) RDPParkedDisplays *parked;
+@property (nonatomic, assign) uint64_t parkGeneration;
+@property (nonatomic, strong) dispatch_queue_t parkQueue;
 @end
 
 /* Process-wide active-session flag. The daemon runs a single RDPServer, so a
@@ -33,6 +42,19 @@
  * _Atomic with acquire/release gives the correct happens-before guarantee. */
 static _Atomic int32_t g_hasActiveSession = 0;
 
+/* The reconnect cookie of the active (or just dropped) session. One server per
+ * process, one desktop, one cookie. */
+static RDPReconnectStore g_reconnect;
+static dispatch_once_t   g_reconnectOnce;
+static RDPReconnectStore *reconnect_store(void) {
+    dispatch_once(&g_reconnectOnce, ^{ rdp_reconnect_init(&g_reconnect); });
+    return &g_reconnect;
+}
+
+static BOOL same_user(NSString *a, NSString *b) {
+    return a.length > 0 && b.length > 0 && [a caseInsensitiveCompare:b] == NSOrderedSame;
+}
+
 @implementation RDPServer
 
 + (BOOL)hasActiveSession {
@@ -42,8 +64,10 @@ static _Atomic int32_t g_hasActiveSession = 0;
 - (void)updateActiveSessionFlag {
     /* Caller holds @synchronized(self); the store pairs with the acquire load
      * in +hasActiveSession to form a proper happens-before edge. */
+    /* Displays kept for a reconnect count: restarting the daemon (auto-update)
+     * would take them away from the client that is about to come back. */
     atomic_store_explicit(&g_hasActiveSession,
-                          (_activeSession != nil) ? 1 : 0,
+                          (_activeSession != nil || _parked != nil) ? 1 : 0,
                           memory_order_release);
 }
 
@@ -55,6 +79,7 @@ static _Atomic int32_t g_hasActiveSession = 0;
         _sessions  = [NSMutableArray array];
         _acceptQueue = dispatch_queue_create("com.macosrdp.accept",
                                              DISPATCH_QUEUE_SERIAL);
+        _parkQueue = dispatch_queue_create("com.macosrdp.park", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -271,6 +296,95 @@ static NSString *client_address_string(const struct sockaddr_storage *ss) {
         if (left <= 0.05) break;
         [s waitForTeardown:left];
     }
+    /* Nobody is coming back to a stopped server: put the Mac's displays back. */
+    rdp_reconnect_revoke_all(reconnect_store());
+    [self destroyParked:[self takeParked] reason:"server stopping"];
+}
+
+#pragma mark - Reconnection
+
+/* Caller owns the result; nil if nothing is parked. */
+- (nullable RDPParkedDisplays *)takeParked {
+    RDPParkedDisplays *p;
+    @synchronized(self) {
+        p = _parked;
+        _parked = nil;
+        _parkGeneration++;          /* disarms the grace timer */
+        [self updateActiveSessionFlag];
+    }
+    return p;
+}
+
+/* Blocks until the displays are gone and the physical ones are back. */
+- (void)destroyParked:(nullable RDPParkedDisplays *)parked reason:(const char *)reason {
+    if (!parked) return;
+    dispatch_sync(_parkQueue, ^{
+        rdp_info("reconnect: releasing the %lu display(s) kept for '%s' (%s)",
+                 (unsigned long)parked.displays.count, parked.user.UTF8String, reason);
+        [parked destroy];
+    });
+}
+
+- (BOOL)session:(RDPSession *)session issueReconnectCookieForUser:(NSString *)user
+        logonId:(uint32_t *)logonId random:(uint8_t *)random16 {
+    if (!_running || rdp_reconnect_grace_seconds() == 0) return NO;
+    return rdp_reconnect_issue(reconnect_store(), user.UTF8String, logonId, random16) ? YES : NO;
+}
+
+- (nullable NSString *)session:(RDPSession *)session
+       userForReconnectLogonId:(uint32_t)logonId
+                      verifier:(const uint8_t *)verifier16
+                  clientRandom:(const uint8_t *)clientRandom32 {
+    char user[RDP_ARC_USER_MAX];
+    if (!rdp_reconnect_verify(reconnect_store(), logonId, verifier16, clientRandom32, 32,
+                              rdp_reconnect_now(), user, sizeof(user)))
+        return nil;
+    return [NSString stringWithUTF8String:user];
+}
+
+/* Called from the ending session's teardown, before its -waitForTeardown:
+ * returns to a session that is taking over. */
+- (void)session:(RDPSession *)session didEndReconnectable:(BOOL)reconnectable
+         parked:(nullable RDPParkedDisplays *)parked {
+    uint32_t logonId = session.reconnectLogonId;
+    uint32_t grace = rdp_reconnect_grace_seconds();
+    if (!reconnectable || !_running || grace == 0) {
+        /* Ended on purpose: its cookie must not open a new session. */
+        if (logonId) rdp_reconnect_revoke(reconnect_store(), logonId);
+        [self destroyParked:parked reason:"session ended"];
+        return;
+    }
+    if (logonId)
+        rdp_reconnect_set_deadline(reconnect_store(), logonId, rdp_reconnect_now() + grace);
+    if (!parked) return;
+
+    RDPParkedDisplays *stale;
+    uint64_t generation;
+    @synchronized(self) {
+        stale = _parked;                /* never two sets of kept displays */
+        _parked = parked;
+        generation = ++_parkGeneration;
+        [self updateActiveSessionFlag];
+    }
+    [self destroyParked:stale reason:"replaced"];
+    rdp_info("reconnect: holding %lu display(s) for '%s' for %u s",
+             (unsigned long)parked.displays.count, parked.user.UTF8String, grace);
+
+    __weak typeof(self) weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)grace * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        typeof(self) s = weak;
+        if (!s) return;
+        RDPParkedDisplays *expired = nil;
+        @synchronized(s) {
+            if (s.parkGeneration == generation && s.parked == parked) {
+                expired = parked;
+                s.parked = nil;
+                [s updateActiveSessionFlag];
+            }
+        }
+        [s destroyParked:expired reason:"the client did not come back in time"];
+    });
 }
 
 /* A session authenticated its client and wants to own the display. Make it the
@@ -284,6 +398,7 @@ static NSString *client_address_string(const struct sockaddr_storage *ss) {
         return NO;
     }
 
+    NSString *user = session.authenticatedUser;
     RDPSession *previous = nil;
     @synchronized(self) {
         previous = _activeSession;
@@ -305,7 +420,13 @@ static NSString *client_address_string(const struct sockaddr_storage *ss) {
          * virtual display + display assertions), then block until it has done so
          * BEFORE we let the new session create its own virtual display — two live
          * virtual displays would both map to the main display and fight. */
-        [previous disconnect];
+        /* The same user from a new connection is a reconnect the old connection
+         * has not noticed yet (a network drop leaves it open for a while): the
+         * old session hands its displays over instead of removing them. */
+        if (same_user(previous.authenticatedUser, user))
+            [previous disconnectForHandover];
+        else
+            [previous disconnect];
         if (![previous waitForTeardown:10.0])
             rdp_error("TAKEOVER: previous session %s did not tear down in time — "
                       "proceeding anyway (display may briefly conflict)",
@@ -326,6 +447,18 @@ static NSString *client_address_string(const struct sockaddr_storage *ss) {
             [self updateActiveSessionFlag];
             return NO;
         }
+    }
+
+    /* Displays kept from a dropped session: this user's own are resumed, anyone
+     * else's are removed (and the Mac put back) before this session builds its
+     * displays. The empty sync lets a grace-period release that is already under
+     * way finish first. */
+    RDPParkedDisplays *parked = [self takeParked];
+    if (parked && same_user(parked.user, user)) {
+        [session adoptParkedDisplays:parked];
+    } else {
+        [self destroyParked:parked reason:"a different user connected"];
+        dispatch_sync(_parkQueue, ^{});
     }
     return YES;
 }

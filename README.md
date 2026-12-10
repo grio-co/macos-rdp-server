@@ -4,15 +4,36 @@ A lightweight RDP server daemon for macOS Tahoe and later. Connect to your Mac f
 
 ## Features
 
-- **H.264 hardware encoding** via VideoToolbox — low latency, low CPU
-- **CGVirtualDisplay** — creates a dedicated virtual display for each session; your physical screen is undisturbed
-- **Full keyboard & mouse injection** via CGEventPost with a complete RDP scan-code table
-- **Bidirectional clipboard** — text and images sync between client and host
-- **System audio redirection** — hear your Mac's audio through the RDP client
+**Picture**
+- **H.264 hardware encoding** (AVC420 through the RDP graphics pipeline) via VideoToolbox — low latency, low CPU
+- **One virtual display per client monitor**, up to 15, arranged like the client's; your physical screens are moved aside or mirrored and put back afterwards
+- **Dynamic resolution and HiDPI** — the session follows the client window's size and scale
+- **Fallbacks for other clients** — RemoteFX progressive for clients that cannot decode H.264; RemoteFX or bitmap updates for clients without the graphics pipeline (Guacamole, older FreeRDP, rdesktop)
+- **Frame-acknowledgement flow control and adaptive bitrate**
+
+**Input**
+- **Keyboard and mouse** via CGEventPost with a complete RDP scan-code table, Unicode input, lock-key sync, extra mouse buttons and both wheels
+- **The client's keyboard layout** is selected on the Mac for the session and yours restored afterwards
+- **Real cursor shapes**, drawn by the client so the pointer never lags the video
+- **DriverKit HID extension** *(optional, requires Apple Developer account)* — injects input at the HID level, works at the login window and in secure input fields
+
+**Redirection**
+- **Clipboard** both ways — text, HTML, RTF, images and files
+- **Audio** from the Mac to the client, and the client's microphone to the Mac (opt-in)
+- **Client drives** appear on the Mac (through a local WebDAV bridge)
+
+**Connection**
+- **TLS 1.2+ and Network Level Authentication**; logons are checked against the Mac account, with lockout, an allowed-user list, idle timeout and an audit log — see [docs/security.md](docs/security.md)
+- **Automatic reconnection** — a dropped connection keeps the session's displays for a minute, and the client comes back without a password prompt and with every window where it was
+- **Heartbeats and network measurement** — a lost link is noticed in seconds, and the client is told round-trip time and bandwidth
+- **Disconnect reasons** — a client replaced by another connection, timed out or refused is told why instead of retrying
+
+**Operation**
+- **launchd integration** — starts at login, restarts on crash, restores brightness and keyboard layout if it died mid-session
+- **Menu-bar app** for the settings; **signed auto-update**
 - **Structured logging** — four levels (ERROR / INFO / VERBOSE / DEBUG), set via flag or env var
-- **DriverKit HID extension** *(optional, requires Apple Developer account)* — injects input at the HID stack level, works at the login window and in secure input fields
-- **launchd integration** — auto-starts at boot, restarts on crash
-- **TLS encryption** — self-signed certificate generated on install; clients trust on first connect
+
+How each feature compares with a Windows host, what has been tested against which client, and every environment variable: [docs/TESTING.md](docs/TESTING.md).
 
 ## Requirements
 

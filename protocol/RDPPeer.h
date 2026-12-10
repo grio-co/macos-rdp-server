@@ -366,6 +366,10 @@ typedef enum {
  * afterwards — destroy it. Holds xportLock. */
 void rdp_peer_close(freerdp_peer *peer, RDPCloseReason reason);
 
+/* The client's Windows keyboard layout id (Client Core Data keyboardLayout,
+ * e.g. 0x00000407 German); 0 if it sent none. Valid after activation. */
+uint32_t rdp_peer_get_keyboard_layout(freerdp_peer *peer);
+
 /* Round-trip time to the client in ms, measured by continuous network
  * auto-detect (RDP_NET_AUTODETECT, on by default; needs a client that supports
  * it). Returns false until there is a measurement. Any thread. */

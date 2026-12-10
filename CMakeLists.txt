@@ -113,6 +113,8 @@ add_executable(macos-rdp-daemon
     display/FrameEncoder.m
     display/CursorCapture.m
     input/InputInjector.m
+    input/KeyboardLayout.m
+    input/KeyboardLayoutMap.c
     input/ClipboardSync.m
     audio/AudioCapture.m
     audio/AudioInput.m
@@ -142,6 +144,7 @@ target_link_libraries(macos-rdp-daemon PRIVATE
     "-framework CoreAudio"
     "-framework AudioToolbox"
     "-framework AppKit"
+    "-framework Carbon"
     "-framework ApplicationServices"
     "-framework ImageIO"
     "-framework OpenDirectory"

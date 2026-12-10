@@ -1116,6 +1116,11 @@ void rdp_peer_close(freerdp_peer *peer, RDPCloseReason reason) {
                 ok ? "" : " — close sequence could not be sent");
 }
 
+uint32_t rdp_peer_get_keyboard_layout(freerdp_peer *peer) {
+    if (!peer || !peer->context) return 0;
+    return freerdp_settings_get_uint32(peer->context->settings, FreeRDP_KeyboardLayout);
+}
+
 bool rdp_peer_get_rtt(freerdp_peer *peer, uint32_t *baseMs, uint32_t *averageMs) {
     if (!peer || !peer->context) return false;
     RDPPeerContext *ctx = (RDPPeerContext *)peer->context;

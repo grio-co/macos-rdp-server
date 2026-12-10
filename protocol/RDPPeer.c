@@ -17,6 +17,7 @@
 #include <freerdp/channels/drdynvc.h>
 #include <freerdp/session.h>
 #include <freerdp/autodetect.h>
+#include <freerdp/heartbeat.h>
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include <winpr/ssl.h>
@@ -250,6 +251,9 @@ static void peer_apply_settings(freerdp_peer *peer) {
     /* Network Characteristics Detection: offered here, used only if the client
      * announces support too (FreeRDP clears the setting otherwise). Brings the
      * connect-time RTT probe and the continuous one in rdp_peer_run_once. */
+    /* Heartbeat PDUs (peer_heartbeat_tick), for clients that announce support. */
+    const char *hb = getenv("RDP_HEARTBEAT");
+    freerdp_settings_set_bool(s,   FreeRDP_SupportHeartbeatPdu, !(hb && strcmp(hb, "0") == 0));
     const char *nad = getenv("RDP_NET_AUTODETECT");
     freerdp_settings_set_bool(s,   FreeRDP_NetworkAutoDetect,
                               !(nad && strcmp(nad, "0") == 0));
@@ -1149,6 +1153,31 @@ uint32_t rdp_peer_get_bandwidth(freerdp_peer *peer) {
     return kbps;
 }
 
+/* Heartbeat (MS-RDPBCGR 2.2.16.1): one a second tells the client the server is
+ * there. A client that misses RDP_HB_WARN of them shows its "connection
+ * quality" warning; after RDP_HB_RECONNECT it stops waiting for TCP to give up
+ * (which takes minutes) and starts reconnecting. The reconnect count is
+ * generous on purpose: this loop also rebuilds displays, which can hold it for
+ * a few seconds. Run loop, xportLock held. */
+#define RDP_HB_PERIOD_S   1
+#define RDP_HB_WARN       5
+#define RDP_HB_RECONNECT  15
+static void peer_heartbeat_tick(freerdp_peer *peer) {
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    if (!ctx->activated || !ctx->logonInfoSent) return;
+    if (!freerdp_settings_get_bool(peer->context->settings, FreeRDP_SupportHeartbeatPdu)) return;
+    uint64_t now = GetTickCount64();
+    if (ctx->heartbeatMs && now - ctx->heartbeatMs < RDP_HB_PERIOD_S * 1000u) return;
+    ctx->heartbeatMs = now;
+    if (!freerdp_heartbeat_send_heartbeat_pdu(peer, RDP_HB_PERIOD_S, RDP_HB_WARN, RDP_HB_RECONNECT)) {
+        rdp_verbose("heartbeat could not be sent");
+    } else if (!ctx->heartbeatLogged) {
+        ctx->heartbeatLogged = true;
+        rdp_verbose("heartbeat on: every %d s, client warns after %d missed, reconnects after %d",
+                    RDP_HB_PERIOD_S, RDP_HB_WARN, RDP_HB_RECONNECT);
+    }
+}
+
 /* Run loop, xportLock held: send the next RTT Measure Request when it is due. */
 static void peer_rtt_tick(freerdp_peer *peer) {
     RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
@@ -1646,6 +1675,7 @@ bool rdp_peer_run_once(freerdp_peer *peer) {
     if (ok && ctx->clip) rdp_clip_pump(ctx->clip);
 
     if (ok) peer_rtt_tick(peer);
+    if (ok) peer_heartbeat_tick(peer);
 
     /* Drain rdpdr static VC messages (RDP_RDPDR_ENABLED=1 only). */
     if (ok && ctx->rdpdrEvent &&

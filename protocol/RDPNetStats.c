@@ -54,3 +54,49 @@ uint32_t rdp_rtt_average(const RDPRttStats *st) {
     uint32_t avg = (uint32_t)((sum + n / 2) / n);
     return avg ? avg : 1;
 }
+
+void rdp_bw_init(RDPBwStats *st) { memset(st, 0, sizeof(*st)); }
+
+bool rdp_bw_begin(RDPBwStats *st, uint64_t nowMs, uint32_t frameBytes, uint16_t *seq) {
+    if (frameBytes < RDP_BW_MIN_FRAME_BYTES) return false;
+    if (st->pending) {
+        if (nowMs - st->startMs < RDP_BW_TIMEOUT_MS) return false;
+        st->pending = false;         /* the client never answered */
+        st->discarded++;
+    } else if (st->everStarted && nowMs - st->startMs < RDP_BW_INTERVAL_MS) {
+        return false;
+    }
+    st->seq++;
+    st->pending = true;
+    st->everStarted = true;
+    st->startMs = nowMs;
+    if (seq) *seq = st->seq;
+    return true;
+}
+
+bool rdp_bw_on_result(RDPBwStats *st, uint16_t seq, uint32_t timeDeltaMs, uint32_t byteCount) {
+    if (!st->pending || seq != st->seq) return false;
+    st->pending = false;
+    /* Less than the frame that was bracketed: the client missed part of it. */
+    if (byteCount < RDP_BW_MIN_FRAME_BYTES) { st->discarded++; return false; }
+    if (timeDeltaMs == 0) timeDeltaMs = 1;   /* arrived within one clock step */
+    uint64_t kbps = (uint64_t)byteCount * 8u / timeDeltaMs;   /* bits per ms */
+    st->ring[st->head] = kbps > UINT32_MAX ? UINT32_MAX : (uint32_t)kbps;
+    st->head = (st->head + 1) % RDP_BW_RING;
+    if (st->count < RDP_BW_RING) st->count++;
+    st->samples++;
+    return true;
+}
+
+uint32_t rdp_bw_estimate(const RDPBwStats *st) {
+    if (st->count == 0) return 0;
+    uint32_t v[RDP_BW_RING];
+    for (uint32_t i = 0; i < st->count; i++) v[i] = st->ring[i];
+    for (uint32_t i = 1; i < st->count; i++)          /* insertion sort, <= 8 */
+        for (uint32_t j = i; j > 0 && v[j - 1] > v[j]; j--) {
+            uint32_t t = v[j]; v[j] = v[j - 1]; v[j - 1] = t;
+        }
+    uint32_t mid = st->count / 2;
+    uint32_t med = (st->count % 2) ? v[mid] : (uint32_t)(((uint64_t)v[mid - 1] + v[mid]) / 2);
+    return med ? med : 1;
+}

@@ -84,7 +84,57 @@ static void test_base_average_report(void) {
     CHECK(rdp_rtt_base(&st) == 1 && rdp_rtt_average(&st) == 1);
 }
 
+static void test_bandwidth(void) {
+    RDPBwStats st;
+    rdp_bw_init(&st);
+    uint16_t seq = 0, seq2 = 0;
+    CHECK(rdp_bw_estimate(&st) == 0);
+    /* Small frames are never bracketed; a big one is, at once. */
+    CHECK(!rdp_bw_begin(&st, 1000, RDP_BW_MIN_FRAME_BYTES - 1, &seq));
+    CHECK(rdp_bw_begin(&st, 1000, 100000, &seq));
+    CHECK(!rdp_bw_begin(&st, 1010, 100000, &seq2));            /* one at a time */
+    /* 100 000 bytes in 80 ms = 10 Mbit/s. */
+    CHECK(!rdp_bw_on_result(&st, (uint16_t)(seq + 1), 80, 100000));   /* not ours */
+    CHECK(rdp_bw_on_result(&st, seq, 80, 100000));
+    CHECK(rdp_bw_estimate(&st) == 10000);
+    CHECK(!rdp_bw_on_result(&st, seq, 80, 100000));            /* duplicate */
+    /* Not again until the interval has passed. */
+    CHECK(!rdp_bw_begin(&st, 1000 + RDP_BW_INTERVAL_MS - 1, 100000, &seq));
+    CHECK(rdp_bw_begin(&st, 1000 + RDP_BW_INTERVAL_MS, 100000, &seq));
+    /* The client saw too little: discarded, the estimate stands. */
+    CHECK(!rdp_bw_on_result(&st, seq, 5, 1000));
+    CHECK(rdp_bw_estimate(&st) == 10000 && st.discarded == 1);
+
+    /* No answer: given up after the timeout; the late answer is ignored. */
+    uint64_t t = 100000;
+    CHECK(rdp_bw_begin(&st, t, 100000, &seq));
+    CHECK(!rdp_bw_begin(&st, t + RDP_BW_TIMEOUT_MS - 1, 100000, &seq2));
+    CHECK(rdp_bw_begin(&st, t + RDP_BW_TIMEOUT_MS, 100000, &seq2));
+    CHECK(!rdp_bw_on_result(&st, seq, 80, 100000));
+    CHECK(rdp_bw_on_result(&st, seq2, 40, 100000));            /* 20 Mbit/s */
+    CHECK(rdp_bw_estimate(&st) == 15000);                      /* median of 10 and 20 */
+
+    /* The median shrugs off one wild result (0 ms = one clock step). */
+    rdp_bw_init(&st);
+    t = 0;
+    uint32_t deltas[] = { 80, 0, 82, 78, 80 };
+    for (unsigned i = 0; i < 5; i++) {
+        CHECK(rdp_bw_begin(&st, t, 100000, &seq));
+        CHECK(rdp_bw_on_result(&st, seq, deltas[i], 100000));
+        t += RDP_BW_INTERVAL_MS;
+    }
+    CHECK(rdp_bw_estimate(&st) == 10000);
+    /* Old results leave the ring: a slower link shows after 8 measurements. */
+    for (unsigned i = 0; i < RDP_BW_RING; i++) {
+        CHECK(rdp_bw_begin(&st, t, 100000, &seq));
+        CHECK(rdp_bw_on_result(&st, seq, 800, 100000));
+        t += RDP_BW_INTERVAL_MS;
+    }
+    CHECK(rdp_bw_estimate(&st) == 1000);
+}
+
 int main(void) {
+    test_bandwidth();
     test_pacing();
     test_stale_and_lost();
     test_base_average_report();

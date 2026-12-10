@@ -81,9 +81,14 @@ static int  g_netchars;
 static pNetworkCharacteristicsResult o_netchar;
 static BOOL w_netchar(rdpAutoDetect *ad, RDP_TRANSPORT_TYPE transport, UINT16 seq,
                       const rdpNetworkCharacteristicsResult *r) {
+    static bool sawBandwidth;
     if (g_netchars++ == 0)
         printf("  network characteristics: base RTT %u ms, average RTT %u ms\n",
                r->baseRTT, r->averageRTT);
+    if (!sawBandwidth && r->type == RDP_NETCHAR_RESULT_TYPE_BASE_RTT_BW_AVG_RTT) {
+        sawBandwidth = true;
+        printf("  network characteristics: bandwidth %u kbit/s\n", r->bandwidth);
+    }
     return o_netchar ? o_netchar(ad, transport, seq, r) : TRUE;
 }
 static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {

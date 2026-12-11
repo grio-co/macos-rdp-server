@@ -109,6 +109,7 @@ enum { kBtnLeft = 0, kBtnRight = 1, kBtnMiddle = 2, kBtnBack = 3, kBtnForward = 
     ILClickTracker _click;
     double _wheelAccV, _wheelAccH;
     CGPoint _lastPos;
+    int64_t _relDX, _relDY;        /* movement to report on the next mouse event (relative mode) */
     NSMutableIndexSet *_heldKeys;  /* non-modifier VKs currently down */
     io_connect_t _hid;             /* IOHIDSystem connection for Caps Lock */
     ILRect _monRects[16];          /* multi-monitor map (desktop coords) */
@@ -364,6 +365,14 @@ static void btnTypes(int btn, CGEventType *down, CGEventType *up, CGEventType *d
         CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, button);
     if (clickState > 0)
         CGEventSetIntegerValueField(event, kCGMouseEventClickState, clickState);
+    if (_relDX || _relDY) {
+        /* Relative mode: report what the client's mouse did, also when the
+         * pointer is stopped at a display edge (a game reads these, not the
+         * position). */
+        CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, _relDX);
+        CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, _relDY);
+        _relDX = _relDY = 0;
+    }
     CGEventPost(kCGSessionEventTap, event);
     CFRelease(event);
     _lastPos = pos;
@@ -371,13 +380,17 @@ static void btnTypes(int btn, CGEventType *down, CGEventType *up, CGEventType *d
 
 /* Press/release of button slot `btn`, or (btn < 0) a move/drag. */
 - (void)handleButton:(int)btn down:(BOOL)down x:(uint16_t)x y:(uint16_t)y {
-    CGPoint pos = [self globalPointForDesktopX:x y:y];
+    [self handleButton:btn down:down at:[self globalPointForDesktopX:x y:y] clickX:x clickY:y];
+}
+
+/* `cx`,`cy` only tell successive clicks apart (double-click distance). */
+- (void)handleButton:(int)btn down:(BOOL)down at:(CGPoint)pos clickX:(int)cx clickY:(int)cy {
     CGEventType tDown, tUp, tDrag; CGMouseButton cgb;
     if (btn >= 0) {
         btnTypes(btn, &tDown, &tUp, &tDrag, &cgb);
         if (down) {
             double now = NSProcessInfo.processInfo.systemUptime;
-            int cs = il_click_down(&_click, btn, now, NSEvent.doubleClickInterval, x, y);
+            int cs = il_click_down(&_click, btn, now, NSEvent.doubleClickInterval, cx, cy);
             _buttonMask |= (1u << btn);
             [self postMouseType:tDown button:cgb at:pos clickState:cs];
         } else {
@@ -413,6 +426,57 @@ static void btnTypes(int btn, CGEventType *down, CGEventType *up, CGEventType *d
     if      (flags & RDP_XFLAGS_BUTTON1) [self handleButton:kBtnBack    down:down x:x y:y];
     else if (flags & RDP_XFLAGS_BUTTON2) [self handleButton:kBtnForward down:down x:x y:y];
     else if (flags & RDP_PTR_MOVE)       [self handleButton:-1          down:NO   x:x y:y];
+}
+
+/* Points per client pixel on the display at `pos`, and the session's displays. */
+- (int)sessionDisplays:(ILRect *)out scaleAt:(CGPoint)pos scale:(double *)scale {
+    *scale = 1.0;
+    if (_monCount > 0) {
+        for (uint32_t i = 0; i < _monCount; i++) {
+            CGRect b = CGDisplayBounds(_monDisplays[i]);
+            out[i] = (ILRect){ b.origin.x, b.origin.y, b.size.width, b.size.height };
+        }
+        int i = il_monitor_at(out, (int)_monCount, pos.x, pos.y);
+        if (_monRects[i].w > 0) *scale = out[i].w / _monRects[i].w;
+        return (int)_monCount;
+    }
+    CGRect b = CGDisplayBounds(_displayID);
+    out[0] = (ILRect){ b.origin.x, b.origin.y, b.size.width, b.size.height };
+    /* Same content rectangle as globalPointForDesktopX:y: (bars excluded). */
+    double macAspect  = b.size.height > 0 ? b.size.width / b.size.height : 1.0;
+    double surfAspect = (_srcH > 0) ? (double)_srcW / (double)_srcH : macAspect;
+    double contentW = (macAspect < surfAspect) ? (double)_srcH * macAspect : (double)_srcW;
+    if (contentW > 0) *scale = b.size.width / contentW;
+    return 1;
+}
+
+/* Relative mouse event: a movement, not a position. The pointer moves from
+ * where it is now (the Mac may have moved it since the last event). */
+- (void)injectRelMouseEvent:(uint16_t)flags dx:(int16_t)dx dy:(int16_t)dy {
+    CGPoint cur = _lastPos;
+    CGEventRef probe = CGEventCreate(NULL);
+    if (probe) { cur = CGEventGetLocation(probe); CFRelease(probe); }
+
+    ILRect displays[16];
+    double scale;
+    int n = [self sessionDisplays:displays scaleAt:cur scale:&scale];
+    double nx, ny;
+    il_rel_move(displays, n, cur.x, cur.y, dx, dy, scale, &nx, &ny);
+    CGPoint pos = CGPointMake(nx, ny);
+    int cx = (int)lround(nx), cy = (int)lround(ny);
+
+    if (dx || dy) {
+        _relDX = dx; _relDY = dy;
+        [self handleButton:-1 down:NO at:pos clickX:cx clickY:cy];
+    }
+    BOOL down = (flags & RDP_PTR_DOWN) != 0;
+    int btn = -1;
+    if      (flags & RDP_PTR_BUTTON1)    btn = kBtnLeft;
+    else if (flags & RDP_PTR_BUTTON2)    btn = kBtnRight;
+    else if (flags & RDP_PTR_BUTTON3)    btn = kBtnMiddle;
+    else if (flags & RDP_XFLAGS_BUTTON1) btn = kBtnBack;
+    else if (flags & RDP_XFLAGS_BUTTON2) btn = kBtnForward;
+    if (btn >= 0) [self handleButton:btn down:down at:pos clickX:cx clickY:cy];
 }
 
 /* Direction mapping:

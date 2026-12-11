@@ -80,6 +80,10 @@ static bool g_reconnect, g_quick;
 static bool g_expectNetchar;
 static int  g_netchars;
 static pNetworkCharacteristicsResult o_netchar;
+/* --rel-mouse: ask for relative mouse input; the server must offer it. Two
+ * moves that cancel out are sent, so the Mac's pointer ends where it was. */
+static bool g_relMouse;
+
 /* --expect-heartbeat: the server must send Heartbeat PDUs; needs /heartbeat. */
 static bool g_expectHeartbeat;
 static int  g_heartbeats;
@@ -235,6 +239,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--expect-heartbeat") == 0) g_expectHeartbeat = true;
         else if (strcmp(argv[i], "--no-h264") == 0) g_noH264 = true;
         else if (strcmp(argv[i], "--legacy") == 0) g_legacy = true;
+        else if (strcmp(argv[i], "--rel-mouse") == 0) g_relMouse = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
     }
     if (sep < 0) { fprintf(stderr, "usage: %s [--expect-monitors N] [--hold-ms N [--hold-until FILE]] -- <client args>\n", argv[0]); return 2; }
@@ -259,6 +264,7 @@ int main(int argc, char **argv) {
         freerdp_settings_set_bool(s, FreeRDP_GfxAVC444v2, FALSE);
         freerdp_settings_set_bool(s, FreeRDP_GfxProgressive, TRUE);
     }
+    if (g_relMouse) freerdp_settings_set_bool(s, FreeRDP_HasRelativeMouseEvent, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_SupportDisplayControl, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_DynamicResolutionUpdate, TRUE);
 
@@ -309,6 +315,16 @@ int main(int argc, char **argv) {
             if (g_resets >= 1 && g_caps && now - stepT > 2000) {
                 printf("step 1: initial output %ux%u, %d surface(s), %llu frame(s)\n",
                        g_w, g_h, g_creates, (unsigned long long)g_cmds);
+                if (g_relMouse) {
+                    if (!freerdp_settings_get_bool(ctx->settings, FreeRDP_HasRelativeMouseEvent)) {
+                        rc = fail("server does not offer relative mouse input"); break;
+                    }
+                    if (!freerdp_input_send_rel_mouse_event(ctx->input, PTR_FLAGS_MOVE, 3, 2) ||
+                        !freerdp_input_send_rel_mouse_event(ctx->input, PTR_FLAGS_MOVE, -3, -2)) {
+                        rc = fail("send relative mouse event"); break;
+                    }
+                    printf("  relative mouse: offered by the server, 2 moves sent\n");
+                }
                 if (g_quick) { step = 4; continue; }
                 printf("step 2: request 1600x900\n");
                 if (!send_layout(one, 1)) { rc = fail("send layout"); break; }

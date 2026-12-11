@@ -23,6 +23,7 @@ typedef struct RDPWebDAVServer  RDPWebDAVServer;
 
 typedef void (*RDPPeerInputCallback)(void *userdata, uint16_t flags, uint16_t code);
 typedef void (*RDPPeerMouseCallback)(void *userdata, uint16_t flags, uint16_t x, uint16_t y);
+typedef void (*RDPPeerRelMouseCallback)(void *userdata, uint16_t flags, int16_t dx, int16_t dy);
 typedef void (*RDPPeerReadyCallback)(void *userdata, uint32_t width, uint32_t height, uint32_t colorDepth);
 /* monitorIndex: the monitor whose encoder must emit an IDR, or -1 for all. */
 typedef void (*RDPPeerKeyframeCallback)(void *userdata, int32_t monitorIndex);
@@ -95,6 +96,10 @@ typedef struct {
     RDPPeerInputCallback     onUnicodeKeyboard;
     RDPPeerMouseCallback     onMouse;
     RDPPeerMouseCallback     onMouseEx;
+    /* Relative mouse (MS-RDPBCGR 2.2.8.1.2.2.7): a movement in client pixels,
+     * with the button flags of both mouse events. Offered unless
+     * RDP_RELATIVE_MOUSE=0; clients send it when an application asks for it. */
+    RDPPeerRelMouseCallback  onRelMouse;
     RDPPeerSyncCallback      onSynchronize;
     RDPPeerReadyCallback     onReady;
     /* Asks an encoder (or all, monitorIndex -1) to emit an IDR keyframe ASAP.

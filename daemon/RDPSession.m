@@ -111,6 +111,7 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
     /* RDPCloseReason to give the client when the server ends the session; 0 =
      * none (the client left, or the daemon is stopping). Any thread. */
     _Atomic uint32_t _closeReason;
+    BOOL _relMouseSeen;                /* logged once per session */
     BOOL _connectionLost;              /* the peer loop ended on a dead connection */
     BOOL _mediaStarted;                /* displays, capture and input are up */
     RDPParkedDisplays *_adopted;       /* a dropped session's displays, until startMedia */
@@ -193,6 +194,7 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
         .onUnicodeKeyboard = rdp_on_unicode_keyboard,
         .onMouse     = rdp_on_mouse,
         .onMouseEx   = rdp_on_mouse_ex,
+        .onRelMouse  = rdp_on_rel_mouse,
         .onSynchronize = rdp_on_synchronize,
         .onReady     = rdp_on_ready,
         .onKeyframeRequest = rdp_on_keyframe_request,
@@ -341,6 +343,17 @@ static void rdp_on_mouse_ex(void *ud, uint16_t flags, uint16_t x, uint16_t y) {
     [self.sec noteInput];
     rdp_debug("mouse_ex flags=0x%04x x=%u y=%u", flags, x, y);
     [self.injector injectMouseExEvent:flags x:x y:y];
+}
+
+static void rdp_on_rel_mouse(void *ud, uint16_t flags, int16_t dx, int16_t dy) {
+    RDPSession *self = (__bridge RDPSession *)ud;
+    [self.sec noteInput];
+    if (!self->_relMouseSeen) {
+        self->_relMouseSeen = YES;
+        rdp_info("mouse: the client is sending relative movement");
+    }
+    rdp_debug("rel mouse flags=0x%04x dx=%d dy=%d", flags, dx, dy);
+    [self.injector injectRelMouseEvent:flags dx:dx dy:dy];
 }
 
 static void rdp_on_synchronize(void *ud, uint32_t flags) {

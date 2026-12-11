@@ -308,6 +308,13 @@ static void peer_apply_settings(freerdp_peer *peer) {
                               rdp_reconnect_grace_seconds() > 0);
     freerdp_settings_set_bool(s,   FreeRDP_HasHorizontalWheel,      TRUE);
     freerdp_settings_set_bool(s,   FreeRDP_HasExtendedMouseEvent,   TRUE);
+    /* Input capability INPUT_FLAG_MOUSE_RELATIVE: the client may send mouse
+     * movement instead of positions. */
+    {
+        const char *rel = getenv("RDP_RELATIVE_MOUSE");
+        freerdp_settings_set_bool(s, FreeRDP_HasRelativeMouseEvent,
+                                  !(rel && strcmp(rel, "0") == 0));
+    }
     freerdp_settings_set_bool(s,   FreeRDP_SoundBeepsEnabled,       FALSE);
     /* Multi-monitor ("Use all my monitors" in mstsc): the client's monitor
      * layout arrives in the MCS data and later over DISP; the session gives each
@@ -423,6 +430,13 @@ static BOOL peer_mouse_ex(rdpInput *input, UINT16 flags, UINT16 x, UINT16 y) {
     RDPPeerContext *ctx = (RDPPeerContext *)input->context;
     if (ctx->callbacks.onMouseEx)
         ctx->callbacks.onMouseEx(ctx->callbacks.userdata, flags, x, y);
+    return TRUE;
+}
+
+static BOOL peer_rel_mouse(rdpInput *input, UINT16 flags, INT16 dx, INT16 dy) {
+    RDPPeerContext *ctx = (RDPPeerContext *)input->context;
+    if (ctx->callbacks.onRelMouse)
+        ctx->callbacks.onRelMouse(ctx->callbacks.userdata, flags, dx, dy);
     return TRUE;
 }
 
@@ -1537,6 +1551,7 @@ freerdp_peer *rdp_peer_create(int fd, const RDPPeerCallbacks *callbacks) {
     peer->context->input->UnicodeKeyboardEvent = peer_unicode_keyboard;
     peer->context->input->MouseEvent           = peer_mouse;
     peer->context->input->ExtendedMouseEvent   = peer_mouse_ex;
+    peer->context->input->RelMouseEvent        = peer_rel_mouse;
     peer->context->input->SynchronizeEvent     = peer_synchronize;
     peer->context->input->FocusInEvent         = peer_focus_in;
 

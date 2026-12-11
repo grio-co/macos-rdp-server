@@ -141,3 +141,27 @@ static inline void il_map_into(ILRect m, ILRect g, double x, double y,
     *ox = g.x + px;
     *oy = g.y + py;
 }
+
+/* ── Relative pointer ────────────────────────────────────────────────────
+ * Relative mouse events (MS-RDPBCGR 2.2.8.1.2.2.7) carry a movement in client
+ * pixels instead of a position; games and 3D applications ask for them.
+ * `scale` converts client pixels to Mac points. The pointer has to stay on one
+ * of the session's displays: a move that would leave all of them is cut short
+ * at the edge of the display the pointer was on (the nearest one if it was on
+ * none), like a real mouse stopping at the edge of the desktop. */
+static inline bool il_rect_contains(ILRect r, double x, double y) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+static inline void il_rel_move(const ILRect *displays, int n, double x, double y,
+                               double dx, double dy, double scale,
+                               double *ox, double *oy) {
+    double nx = x + dx * scale, ny = y + dy * scale;
+    if (n <= 0) { *ox = nx; *oy = ny; return; }
+    for (int i = 0; i < n; i++)
+        if (il_rect_contains(displays[i], nx, ny)) { *ox = nx; *oy = ny; return; }
+    ILRect g = displays[il_monitor_at(displays, n, x, y)];
+    if (nx < g.x) nx = g.x; else if (nx > g.x + g.w - 0.01) nx = g.x + g.w - 0.01;
+    if (ny < g.y) ny = g.y; else if (ny > g.y + g.h - 0.01) ny = g.y + g.h - 0.01;
+    *ox = nx; *oy = ny;
+}

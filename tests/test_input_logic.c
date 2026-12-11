@@ -42,6 +42,25 @@ int main(void) {
         assert(fabs(gx - 100.5) < 1e-9 && fabs(gy - 200.5) < 1e-9);
     }
 
+    {   /* Relative moves: scaled, free between displays, stopped at the outer edge. */
+        ILRect d[2] = { {0, 0, 1280, 800}, {1280, 0, 1920, 1080} };
+        double x, y;
+        il_rel_move(d, 2, 100, 100, 10, -4, 0.5, &x, &y);
+        assert(fabs(x - 105) < 1e-9 && fabs(y - 98) < 1e-9);
+        il_rel_move(d, 2, 1275, 400, 20, 0, 1.0, &x, &y);       /* crosses to display 2 */
+        assert(fabs(x - 1295) < 1e-9 && fabs(y - 400) < 1e-9);
+        il_rel_move(d, 2, 5, 5, -50, -50, 1.0, &x, &y);         /* top-left corner */
+        assert(x == 0 && y == 0);
+        il_rel_move(d, 2, 3190, 1070, 100, 100, 1.0, &x, &y);   /* bottom-right of display 2 */
+        assert(fabs(x - 3199.99) < 1e-9 && fabs(y - 1079.99) < 1e-9);
+        il_rel_move(d, 2, 600, 790, 0, 40, 1.0, &x, &y);        /* below display 1, no display there */
+        assert(fabs(x - 600) < 1e-9 && fabs(y - 799.99) < 1e-9);
+        il_rel_move(d, 1, 5000, 5000, 1, 1, 1.0, &x, &y);       /* started off every display */
+        assert(fabs(x - 1279.99) < 1e-9 && fabs(y - 799.99) < 1e-9);
+        il_rel_move(NULL, 0, 10, 10, 5, 5, 2.0, &x, &y);        /* no displays known: unclamped */
+        assert(x == 20 && y == 20);
+    }
+
     assert(il_event_flags(0, false) == 0);
     assert(il_event_flags(IL_DEV_LSHIFT | IL_DEV_RCMD, true) ==
            (IL_DEV_LSHIFT | IL_DEV_RCMD | IL_FLAG_SHIFT | IL_FLAG_COMMAND | IL_FLAG_ALPHASHIFT));

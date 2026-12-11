@@ -1494,13 +1494,27 @@ static void register_freerdp_wts(void) {
     WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi());
 }
 
+/* FreeRDP takes the socket over when it attaches it to the transport, and sets
+ * peer->sockfd to -1 at that moment. Until then the socket is still ours, and a
+ * peer freed before that point would leave it open. */
+static void peer_close_unattached_socket(freerdp_peer *peer) {
+    if (peer->sockfd >= 0) {
+        close(peer->sockfd);
+        peer->sockfd = -1;
+    }
+}
+
 freerdp_peer *rdp_peer_create(int fd, const RDPPeerCallbacks *callbacks) {
     winpr_InitializeSSL(WINPR_SSL_INIT_DEFAULT);
     pthread_once(&g_wts_once, register_freerdp_wts);
     rdp_verbose("creating peer for fd=%d", fd);
 
     freerdp_peer *peer = freerdp_peer_new(fd);
-    if (!peer) { rdp_error("freerdp_peer_new failed"); return NULL; }
+    if (!peer) {
+        rdp_error("freerdp_peer_new failed");
+        if (fd >= 0) close(fd);
+        return NULL;
+    }
 
     /* ContextSize (PascalCase in 3.x) replaces context_size. */
     peer->ContextSize  = sizeof(RDPPeerContext);
@@ -1509,6 +1523,7 @@ freerdp_peer *rdp_peer_create(int fd, const RDPPeerCallbacks *callbacks) {
 
     if (!freerdp_peer_context_new(peer)) {
         rdp_error("freerdp_peer_context_new failed");
+        peer_close_unattached_socket(peer);
         freerdp_peer_free(peer);
         return NULL;
     }
@@ -1542,6 +1557,7 @@ freerdp_peer *rdp_peer_create(int fd, const RDPPeerCallbacks *callbacks) {
 
     if (!peer->Initialize(peer)) {
         rdp_error("peer Initialize failed (TLS handshake error)");
+        peer_close_unattached_socket(peer);
         freerdp_peer_context_free(peer);
         freerdp_peer_free(peer);
         return NULL;

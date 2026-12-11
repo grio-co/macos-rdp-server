@@ -245,6 +245,8 @@ struct rdp_peer_context {
     void                *audioInput;   /* __strong RDPAudioInput * under ARC */
 };
 
+/* Takes the socket over: on success FreeRDP owns and closes it; on failure it
+ * is closed before returning NULL. The caller never closes `fd` afterwards. */
 freerdp_peer *rdp_peer_create(int fd, const RDPPeerCallbacks *callbacks);
 void          rdp_peer_destroy(freerdp_peer *peer);
 bool          rdp_peer_run_once(freerdp_peer *peer);

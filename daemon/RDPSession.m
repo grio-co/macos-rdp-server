@@ -207,6 +207,7 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
 
     _peer = rdp_peer_create(_fd, &cb);
     if (!_peer) {
+        _fd = -1;   /* rdp_peer_create closes the socket when it fails */
         rdp_error("rdp_peer_create failed for %s", _address.UTF8String);
         [self endWithError:[NSError errorWithDomain:@"RDPError" code:1
                             userInfo:@{NSLocalizedDescriptionKey: @"peer_create failed"}]];

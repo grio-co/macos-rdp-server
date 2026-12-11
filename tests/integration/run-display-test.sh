@@ -29,7 +29,7 @@ trap 'kill $DPID 2>/dev/null; wait $DPID 2>/dev/null' EXIT
 
 for _ in $(seq 1 50); do nc -z 127.0.0.1 "$PORT" 2>/dev/null && break; sleep 0.1; done
 
-"$PROBE" --expect-monitors "$EXPECT" --reconnect --expect-netchar --expect-heartbeat ${RDP_PROBE_PRE:-} -- /v:127.0.0.1:"$PORT" /u:probe /p:probe \
+"$PROBE" --expect-monitors "$EXPECT" --reconnect --expect-netchar --expect-heartbeat --rel-mouse ${RDP_PROBE_PRE:-} -- /v:127.0.0.1:"$PORT" /u:probe /p:probe \
     /cert:ignore /size:1280x720 -clipboard /audio-mode:2 /gfx:AVC420 /network:auto /heartbeat /log-level:ERROR \
     ${RDP_PROBE_ARGS:-}   # extra client options (word-split), e.g. RDP_PROBE_ARGS=/sec:rdp
 RC=$?
@@ -43,6 +43,10 @@ if [[ $RC -eq 0 ]] && ! grep -q "reconnect: cookie accepted" "$LOG"; then
 fi
 if [[ $RC -eq 0 && $VD -eq 1 ]] && ! grep -q "resumes on .* kept display" "$LOG"; then
     echo "FAIL: the reconnected session did not resume on the kept displays"; RC=1
+fi
+# The two relative moves the probe sends cancel out (the pointer ends where it was).
+if [[ $RC -eq 0 ]] && ! grep -q "client is sending relative movement" "$LOG"; then
+    echo "FAIL: the daemon did not receive the relative mouse events"; RC=1
 fi
 echo "--- daemon log (reconnect lines)"
 grep -E "reconnect|handing" "$LOG" | sed 's/^/  /' | head -20

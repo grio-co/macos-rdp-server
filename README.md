@@ -14,6 +14,7 @@ A lightweight RDP server daemon for macOS Tahoe and later. Connect to your Mac f
 **Input**
 - **Keyboard and mouse** via CGEventPost with a complete RDP scan-code table, Unicode input, lock-key sync, extra mouse buttons and both wheels
 - **The client's keyboard layout** is selected on the Mac for the session and yours restored afterwards
+- **Relative mouse movement** for games and 3D applications, when the client asks for it
 - **Real cursor shapes**, drawn by the client so the pointer never lags the video
 - **DriverKit HID extension** *(optional, requires Apple Developer account)* — injects input at the HID level, works at the login window and in secure input fields
 

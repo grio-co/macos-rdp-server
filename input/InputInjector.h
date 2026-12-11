@@ -43,6 +43,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)injectMouseEvent:(uint16_t)flags x:(uint16_t)x y:(uint16_t)y;
 /* Extended mouse (X buttons: back/forward) — PTR_XFLAGS_* in flags. */
 - (void)injectMouseExEvent:(uint16_t)flags x:(uint16_t)x y:(uint16_t)y;
+/* Relative mouse event (TS_RELPOINTER_EVENT): `dx`,`dy` in client pixels; the
+ * flags are RDP_PTR_MOVE/DOWN/BUTTON1-3 and RDP_XFLAGS_BUTTON1-2 together. */
+- (void)injectRelMouseEvent:(uint16_t)flags dx:(int16_t)dx dy:(int16_t)dy;
 /* Wheel rotation is encoded entirely within flags; decoded internally. */
 - (void)injectMouseWheelEvent:(uint16_t)flags x:(uint16_t)x y:(uint16_t)y;
 /* Make the Mac's Caps Lock match the client (KBD_SYNC_* flags). */

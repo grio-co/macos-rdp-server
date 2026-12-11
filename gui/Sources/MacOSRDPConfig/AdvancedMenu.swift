@@ -62,6 +62,7 @@ final class AdvancedMenu: NSObject {
     ]
     static let performanceToggles: [Toggle] = [
         Toggle(key: "RDP_NET_AUTODETECT", title: "Measure the connection (quality indicator in the client)", defaultOn: true),
+        Toggle(key: "RDP_RELATIVE_MOUSE", title: "Relative mouse movement (games, 3D applications)", defaultOn: true),
     ]
     /// Written by the GUI only; the daemon side is added in parallel work.
     static let performanceChoices: [Choice] = [

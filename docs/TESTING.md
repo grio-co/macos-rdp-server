@@ -232,9 +232,10 @@ tests/integration/run-display-test.sh --virtual  # real virtual displays; expect
 `--virtual` temporarily moves the physical displays aside and restores them afterwards, so the screen flickers and windows may jump; do not run it while someone is working on the Mac. Variables: `RDP_PROBE_ARGS` adds client options (word-split, e.g. `RDP_PROBE_ARGS=/sec:rdp`), `RDP_TEST_LOG_LEVEL` sets the daemon log level (default `verbose`), `RDP_TEST_BIN` the binary, `RDP_TEST_LOG` the log path. Build output can live outside the repo: `RDP_TEST_OUT` (unit test binaries, default `build/tests`) and `RDP_PROBE_DIR` (probe and its daemon log, default `build/probe`).
 
 ### Known issues / in progress
-1. **Drive mounting needs hardware test** — WebDAV bridge is built; test by connecting mstsc with Drives enabled.
-2. **Image clipboard** — PNG support is wired (0xC004), but needs verification against real mstsc.
-3. **Stability soak** — §10 scenarios not run yet.
-4. **Multi-monitor per-display** — span mode works (one big virtual display); per-display virtual displays not built.
-5. **Printer/USB redirection** — out of scope for personal use.
-6. **Upstream FreeRDP PRs** — 1 PERF + 2 MEDIUM fixes ready to file (commands in docs/security-audit-2026-06-02.md).
+1. **Nothing here has been run against mstsc recently** — every ❓ above, and each "untested" note in the parity table, needs a pass with a real Windows client.
+2. **Drive mounting needs a hardware test** — the WebDAV bridge is built; connect mstsc with Drives enabled (section 6).
+3. **Image clipboard** — PNG support is wired (0xC004) but unverified against mstsc.
+4. **Stability soak** — §10 scenarios not run yet.
+5. **Fallback graphics** — the RemoteFX progressive and legacy paths are checked for a non-blank picture only; nobody has looked at colours, quality or CPU use. The legacy path has a fixed desktop size.
+6. **Not built** — AVC444 (mstsc's sharper-text mode; AVC420 is used instead), printer, serial, smart-card and USB redirection, RemoteApp.
+7. **Upstream FreeRDP PRs** — 1 PERF + 2 MEDIUM fixes ready to file (commands in docs/security-audit-2026-06-02.md).

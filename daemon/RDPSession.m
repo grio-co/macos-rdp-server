@@ -8,6 +8,7 @@
 #import "display/DisplayArrangement.h"
 #import "display/ScreenCapture.h"
 #import "display/FrameEncoder.h"
+#import "display/AVC444Encoder.h"
 #import "display/CursorCapture.h"
 #import "input/InputInjector.h"
 #import "input/KeyboardLayout.h"
@@ -36,6 +37,9 @@ static uint32_t bitrate_for(uint32_t w, uint32_t h) {
 @property (nonatomic, strong) VirtualDisplay *display;
 @property (nonatomic, strong) ScreenCapture  *capture;
 @property (nonatomic, strong) FrameEncoder   *encoder;
+/* Made by the capture handler when the client turns out to take AVC444
+ * (RDP_GFX_CODEC=avc444); read by the keyframe and bitrate code. */
+@property (atomic, strong) AVC444Encoder *encoder444;
 @end
 @implementation RDPMonitorPipeline
 @end
@@ -369,9 +373,10 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     NSArray<RDPMonitorPipeline *> *pipes = [self pipelineSnapshot];
     rdp_debug("keyframe requested for monitor %d", monitorIndex);
     if (monitorIndex < 0) {
-        for (RDPMonitorPipeline *p in pipes) [p.encoder forceKeyframe];
+        for (RDPMonitorPipeline *p in pipes) { [p.encoder forceKeyframe]; [p.encoder444 forceKeyframe]; }
     } else if ((NSUInteger)monitorIndex < pipes.count) {
         [pipes[(NSUInteger)monitorIndex].encoder forceKeyframe];
+        [pipes[(NSUInteger)monitorIndex].encoder444 forceKeyframe];
     }
 }
 
@@ -647,7 +652,7 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     /* Quiesce: no new frames, then flush the encoders (their last frames still
      * belong to the current surfaces, which exist until rdp_peer_set_layout). */
     for (RDPMonitorPipeline *p in old) [p.capture stop];
-    for (RDPMonitorPipeline *p in old) [p.encoder stop];
+    for (RDPMonitorPipeline *p in old) { [p.encoder stop]; [p.encoder444 stop]; }
 
     NSMutableArray<VirtualDisplay *> *displays = [NSMutableArray array];
     BOOL allVirtual = YES;
@@ -716,7 +721,9 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
         p.capture = [[ScreenCapture alloc] initWithDisplayID:p.display.displayID];
         __weak FrameEncoder *wenc = p.encoder;
         __weak ScreenCapture *wcap = p.capture;
+        __weak RDPMonitorPipeline *wpipe = p;
         __block BOOL owesFullFrame = NO;   /* capture queue only */
+        __block BOOL avc444Failed = NO;    /* capture queue only */
         p.capture.frameHandler = ^(IOSurfaceRef surface, uint32_t cw, uint32_t ch,
                                    CGRect dirty) {
             (void)cw; (void)ch;
@@ -749,6 +756,37 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
                                         (uint32_t)IOSurfaceGetBytesPerRow(surface),
                                         fw, fh, dx, dy, dw, dh);
                 IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+                return;
+            }
+            /* AVC444 on request: full-resolution colour, as two H.264 streams.
+             * Whether the client takes it is known only once its capabilities
+             * have arrived, so the encoder is made here, on first use. */
+            int v444 = fp ? rdp_peer_gfx_avc444_version(fp, idx) : 0;
+            if (v444) {
+                RDPMonitorPipeline *pipe = wpipe;
+                AVC444Encoder *e444 = pipe.encoder444;
+                if (!e444 && pipe && !avc444Failed) {
+                    e444 = [[AVC444Encoder alloc] initWithWidth:fw height:fh
+                                                         bitrate:wenc.bitrateKbps version:v444];
+                    e444.outputHandler = ^(const uint8_t *main, size_t mainLen,
+                                           const uint8_t *aux, size_t auxLen, BOOL keyFrame,
+                                           uint16_t kx, uint16_t ky, uint16_t kw, uint16_t kh) {
+                        freerdp_peer *peer = weak.peer;
+                        if (peer)
+                            rdp_peer_send_avc444_frame(peer, epoch, idx, main, mainLen, aux, auxLen,
+                                                       fw, fh, keyFrame ? true : false,
+                                                       kx, ky, kw, kh);
+                    };
+                    if ([e444 start]) {
+                        pipe.encoder444 = e444;
+                    } else {
+                        rdp_error("AVC444 encoder could not start for monitor %u — "
+                                  "this monitor stays black; unset RDP_GFX_CODEC", idx);
+                        avc444Failed = YES;
+                        e444 = nil;
+                    }
+                }
+                [e444 encodeFrame:surface dirtyX:dx dirtyY:dy dirtyW:dw dirtyH:dh];
                 return;
             }
             [wenc encodeFrame:surface dirtyX:dx dirtyY:dy dirtyW:dw dirtyH:dh];
@@ -845,6 +883,7 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
             uint32_t kbps = MAX(target * scale / 1000, 300u);
             uint32_t old = p.encoder.bitrateKbps;
             [p.encoder setBitrateKbps:kbps];
+            [p.encoder444 setBitrateKbps:kbps];
             rdp_verbose("adaptive bitrate: %u -> %u kbps (target %u, scale %u/1000, "
                         "ack latency %.0f ms, peak in-flight %u)",
                         old, kbps, target, scale, lat, maxIf);
@@ -865,7 +904,7 @@ static void rdp_on_keyframe_request(void *ud, int32_t monitorIndex) {
     [_cursor stop];
     NSArray<RDPMonitorPipeline *> *pipes = [self pipelineSnapshot];
     for (RDPMonitorPipeline *p in pipes) [p.capture stop];
-    for (RDPMonitorPipeline *p in pipes) [p.encoder stop];
+    for (RDPMonitorPipeline *p in pipes) { [p.encoder stop]; [p.encoder444 stop]; }
     [_audioSink invalidate];   /* before rdp_peer_destroy below */
     if (_audio) {
         AudioCapture *audio = _audio;

@@ -112,6 +112,7 @@ add_executable(macos-rdp-daemon
     display/DisplayArrangement.m
     display/ScreenCapture.m
     display/FrameEncoder.m
+    display/AVC444Encoder.m
     display/CursorCapture.m
     input/InputInjector.m
     input/KeyboardLayout.m

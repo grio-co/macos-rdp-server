@@ -39,6 +39,22 @@ run "RemoteFX"    "RemoteFX"     /rfx
 run "planar"      "(planar)"
 run "interleaved" "(interleaved)" /bpp:16
 
+# Window resize: the client asks for 1600x900, the server resizes the desktop
+# with a deactivate-reactivate, and a picture of the new size must arrive.
+resize() {   # resize <name> <client args...>
+    local name="$1"; shift
+    echo "== resize, $name"
+    local before; before=$(grep -c "legacy output: desktop resized" "$LOG")
+    "$PROBE" --legacy-resize -- /v:127.0.0.1:"$PORT" /u:probe /p:probe /cert:ignore /size:1280x720 \
+        -clipboard /audio-mode:2 -gfx /dynamic-resolution /log-level:OFF "$@" 2>/dev/null | sed 's/^/  /'
+    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "FAIL: resize, $name: probe failed"; RC=1; }
+    [[ $(grep -c "legacy output: desktop resized" "$LOG") -gt $before ]] ||
+        { echo "FAIL: resize, $name: the daemon did not resize the desktop"; RC=1; }
+}
+resize "RemoteFX" /rfx
+resize "planar"
+resize "interleaved" /bpp:16
+
 kill $DPID 2>/dev/null; wait $DPID 2>/dev/null
 echo "--- daemon log: $LOG"
 grep -E "legacy|\[ERROR\] \[(peer|session|legacy)\]" "$LOG" | sed 's/^/  /' | cut -c1-170 | head -20

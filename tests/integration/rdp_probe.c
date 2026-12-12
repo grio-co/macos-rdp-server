@@ -111,6 +111,10 @@ static bool g_noH264;
 /* --legacy: connect without the graphics pipeline (use -gfx among the client
  * args, plus /rfx or /bpp:16 to pick the codec); only the picture is checked. */
 static bool g_legacy;
+/* --legacy-resize: after the first picture, ask for 1600x900 through the
+ * display-control channel; the server must resize the desktop and draw again. */
+static bool g_legacyResize;
+static int  g_desktopResizes;
 static uint64_t g_avcCmds, g_progCmds, g_cmdErrors;
 static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {
     g_cmds++;
@@ -164,6 +168,7 @@ static BOOL probe_pre_connect(freerdp *instance) {
 /* gdi_ResetGraphics resizes the client desktop through update->DesktopResize. */
 static BOOL probe_desktop_resize(rdpContext *context) {
     rdpSettings *s = context->settings;
+    g_desktopResizes++;
     return gdi_resize(context->gdi, freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth),
                       freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight));
 }
@@ -239,6 +244,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--expect-heartbeat") == 0) g_expectHeartbeat = true;
         else if (strcmp(argv[i], "--no-h264") == 0) g_noH264 = true;
         else if (strcmp(argv[i], "--legacy") == 0) g_legacy = true;
+        else if (strcmp(argv[i], "--legacy-resize") == 0) g_legacy = g_legacyResize = true;
         else if (strcmp(argv[i], "--rel-mouse") == 0) g_relMouse = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
     }
@@ -301,6 +307,29 @@ int main(int argc, char **argv) {
             if (!freerdp_check_event_handles(ctx)) { rc = fail_dropped(ctx, "connection dropped"); break; }
         }
         if (rc == 0) rc = check_picture(ctx);
+        if (rc == 0 && g_legacyResize) {
+            static const DISPLAY_CONTROL_MONITOR_LAYOUT big[] = {
+                { DISPLAY_CONTROL_MONITOR_PRIMARY, 0, 0, 1600, 900, 0, 0, 0, 100, 100 },
+            };
+            printf("legacy resize: request 1600x900\n");
+            if (!send_layout(big, 1)) rc = fail("send layout (no display-control channel)");
+            /* Resized, then 3 s for the new picture to arrive. */
+            uint64_t start = GetTickCount64(), resizedAt = 0;
+            while (rc == 0) {
+                HANDLE h[MAXIMUM_WAIT_OBJECTS];
+                DWORD n = freerdp_get_event_handles(ctx, h, ARRAYSIZE(h));
+                if (n == 0) { rc = fail("event handles"); break; }
+                WaitForMultipleObjects(n, h, FALSE, 100);
+                if (!freerdp_check_event_handles(ctx)) { rc = fail_dropped(ctx, "connection dropped"); break; }
+                uint64_t now = GetTickCount64();
+                if (!resizedAt && g_desktopResizes > 0 && ctx->gdi->width == 1600 && ctx->gdi->height == 900)
+                    resizedAt = now;
+                if (resizedAt && now - resizedAt > 3000) break;
+                if (!resizedAt && now - start > 12000) { rc = fail("desktop not resized to 1600x900"); break; }
+            }
+            /* gdi_resize clears the framebuffer, so a picture here was drawn after it. */
+            if (rc == 0) rc = check_picture(ctx);
+        }
         step = 4;
     }
     uint64_t t0 = GetTickCount64(), stepT = t0, cmdsAtStep = 0;

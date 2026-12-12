@@ -181,6 +181,7 @@ struct rdp_peer_context {
      * PostConnect. The encoders are guarded by encLock; the rest by xportLock. */
     bool                 legacyOutput;
     bool                 legacyAcks;                       /* frames are acknowledged */
+    uint32_t             legacyW, legacyH;                 /* desktop size the client has; 0 = none yet */
     uint32_t             legacyAckSeen;                    /* last ack_frame_id handled */
     bool                 legacyFullOwed[RDP_MAX_MONITORS]; /* next frame: whole picture */
     uint64_t             legacySentMs[RDP_MAX_MONITORS];   /* pacing without acks */

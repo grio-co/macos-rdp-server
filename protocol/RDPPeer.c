@@ -650,6 +650,22 @@ static UINT disp_monitor_layout(DispServerContext *context,
         return CHANNEL_RC_OK;
     }
 
+    /* Without the graphics pipeline the desktop is one rectangle whose size is
+     * changed by a reactivation: one monitor only, and only for a client that
+     * said it can take a new desktop size. */
+    if (ctx->legacyOutput) {
+        if (pdu->NumMonitors != 1) {
+            rdp_info("disp: %u monitors requested by a client without the graphics pipeline "
+                     "— ignored (one desktop only)", pdu->NumMonitors);
+            return CHANNEL_RC_OK;
+        }
+        if (!freerdp_settings_get_bool(context->rdpcontext->settings, FreeRDP_DesktopResize)) {
+            rdp_info("disp: resize requested, but the client does not accept a new desktop size "
+                     "— ignored");
+            return CHANNEL_RC_OK;
+        }
+    }
+
     RDPMonitorLayout l = { .count = pdu->NumMonitors };
     for (UINT32 i = 0; i < pdu->NumMonitors; i++) {
         const DISPLAY_CONTROL_MONITOR_LAYOUT *m = &pdu->Monitors[i];
@@ -1304,6 +1320,9 @@ static BOOL peer_activate(freerdp_peer *peer) {
              user ? user : "(none)", domain ? domain : "(none)",
              freerdp_settings_get_string(s, FreeRDP_Password) ? "present" : "absent");
 
+    /* After a desktop resize the client starts from an empty picture. */
+    for (uint32_t i = 0; i < RDP_MAX_MONITORS; i++) ctx->legacyFullOwed[i] = true;
+
     /* A reactivation (Deactivate-Reactivate) calls this again: once is enough. */
     const bool first = !ctx->channelsStarted;
     if (first) peer_log_client(peer);
@@ -1717,7 +1736,13 @@ bool rdp_peer_run_once(freerdp_peer *peer) {
      * FreeRDP client resized, but mstsc never made its window resizable.
      * drdynvc must be READY too. Failure is non-fatal — the client simply
      * can't request resolutions. */
-    if (ok && ctx->disp && !ctx->dispOpened && ctx->gfxOutputReady &&
+    /* A client without the graphics pipeline gets it once its desktop is being
+     * drawn, and only if it can take a new desktop size (resizes reach it as a
+     * reactivation); otherwise its window stays a fixed size. */
+    const bool dispOutputReady = ctx->gfxOutputReady ||
+        (ctx->legacyOutput && ctx->legacyW &&
+         freerdp_settings_get_bool(peer->context->settings, FreeRDP_DesktopResize));
+    if (ok && ctx->disp && !ctx->dispOpened && dispOutputReady &&
         ctx->logonInfoSent &&
         WTSVirtualChannelManagerGetDrdynvcState(ctx->vcm) == DRDYNVC_STATE_READY) {
         if (ctx->disp->Open(ctx->disp) == CHANNEL_RC_OK) {
@@ -1864,7 +1889,21 @@ uint32_t rdp_peer_set_layout(freerdp_peer *peer, const RDPMonitorLayout *layout)
     else
         ctx->surfaceCount = 0;   /* built when the client's GFX caps arrive */
     if (ctx->legacyOutput) {
-        /* No surfaces to build: the client's desktop is the canvas. */
+        /* No surfaces to build: the client's desktop is the canvas. A new size
+         * is announced the way a Windows host does it for these clients, with a
+         * Deactivate All and a fresh capability exchange carrying the new
+         * desktop size (MS-RDPBCGR 1.3.1.3). Nothing is drawn until the client
+         * has finished it (peer_activate). */
+        if (ctx->legacyW && (ctx->legacyW != l.desktopWidth || ctx->legacyH != l.desktopHeight)) {
+            ctx->activated = false;
+            if (peer->context->update->DesktopResize(peer->context))
+                rdp_info("legacy output: desktop resized %ux%u -> %ux%u (deactivate-reactivate)",
+                         ctx->legacyW, ctx->legacyH, l.desktopWidth, l.desktopHeight);
+            else
+                rdp_error("legacy output: the desktop resize could not be sent");
+        }
+        ctx->legacyW = l.desktopWidth;
+        ctx->legacyH = l.desktopHeight;
         for (uint32_t i = 0; i < RDP_MAX_MONITORS; i++) ctx->legacyFullOwed[i] = true;
         ctx->legacyAcks = rdp_legacy_has_frame_acks(s);
         ctx->legacyAckSeen = peer->ack_frame_id;

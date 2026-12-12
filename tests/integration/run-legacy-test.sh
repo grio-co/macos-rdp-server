@@ -53,6 +53,7 @@ resize() {   # resize <name> <client args...>
 }
 resize "RemoteFX" /rfx
 resize "planar"
+resize "interleaved" /bpp:16
 
 kill $DPID 2>/dev/null; wait $DPID 2>/dev/null
 echo "--- daemon log: $LOG"

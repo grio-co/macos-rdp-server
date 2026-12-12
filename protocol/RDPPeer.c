@@ -612,6 +612,20 @@ static UINT gfx_caps_advertise(RdpgfxServerContext *gfx,
         rdp_info("GFX: %s — sending RemoteFX progressive (software encoding)",
                  forced ? "RDP_GFX_CODEC=progressive" : "the client cannot decode H.264");
 
+    /* AVC444 (full-resolution colour, as two H.264 streams): only on request,
+     * and only for a client that can decode it — capabilities 10 and up without
+     * AVC_DISABLED. Version 10.0 has the first variant only. */
+    ctx->gfxAvc444 = 0;
+    if (force && strcmp(force, "avc444") == 0) {
+        if (avc && capset.version >= RDPGFX_CAPVERSION_10) {
+            ctx->gfxAvc444 = capset.version >= RDPGFX_CAPVERSION_101 ? 2 : 1;
+            rdp_info("GFX: RDP_GFX_CODEC=avc444 — sending AVC444%s (two H.264 streams per frame)",
+                     ctx->gfxAvc444 == 2 ? "v2" : "");
+        } else {
+            rdp_info("GFX: RDP_GFX_CODEC=avc444, but the client cannot decode it — AVC420");
+        }
+    }
+
     ctx->gfxReady = true;
     if (ctx->layoutSet)
         gfx_rebuild_surfaces_locked(ctx);
@@ -2070,14 +2084,33 @@ bool rdp_peer_send_raw_frame(freerdp_peer *peer,
     return ok;
 }
 
-bool rdp_peer_send_h264_frame(freerdp_peer *peer,
-                               uint32_t epoch, uint32_t monitorIndex,
-                               const uint8_t *data, size_t len,
-                               uint32_t width, uint32_t height,
-                               bool isKeyFrame,
-                               uint16_t dirtyX, uint16_t dirtyY,
-                               uint16_t dirtyW, uint16_t dirtyH) {
+int rdp_peer_gfx_avc444_version(freerdp_peer *peer, uint32_t monitorIndex) {
+    if (!peer || !peer->context) return 0;
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    pthread_mutex_lock(&ctx->xportLock);
+    int v = (ctx->gfxReady && !ctx->gfxSoftware) ? ctx->gfxAvc444 : 0;
+    if (v && monitorIndex < ctx->layout.count) {
+        const RDPMonitor *mon = &ctx->layout.monitors[monitorIndex];
+        if ((mon->width | mon->height) & 1u) v = 0;   /* the chroma split needs even sizes */
+    } else {
+        v = 0;
+    }
+    pthread_mutex_unlock(&ctx->xportLock);
+    return v;
+}
+
+/* One frame as AVC420 (`aux` NULL, `v444` 0) or AVC444 (`v444` 1 or 2; `data`
+ * is the luma stream and `aux` the chroma stream, either possibly empty). */
+static bool send_avc_frame(freerdp_peer *peer,
+                           uint32_t epoch, uint32_t monitorIndex,
+                           const uint8_t *data, size_t len,
+                           const uint8_t *aux, size_t auxLen, int v444,
+                           uint32_t width, uint32_t height,
+                           bool isKeyFrame,
+                           uint16_t dirtyX, uint16_t dirtyY,
+                           uint16_t dirtyW, uint16_t dirtyH) {
     if (!peer) return false;
+    if (len == 0 && auxLen == 0) return true;
     RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
 
     /* Everything below reads layout/surface state that the run loop and the
@@ -2168,13 +2201,41 @@ bool rdp_peer_send_h264_frame(freerdp_peer *peer,
     cmd.data      = (BYTE *)data;
     cmd.extra     = &avc;
 
+    /* AVC444: the same region for both streams. LC says which are present:
+     * 0 = luma then chroma, 1 = luma only, 2 = chroma only (then it travels in
+     * the first slot). cbAvc420EncodedBitstream1 is the first stream's size on
+     * the wire: region count, 10 bytes per region, the H.264 data. */
+    RDPGFX_AVC444_BITMAP_STREAM avc444 = {0};
+    if (v444) {
+        RDPGFX_AVC420_BITMAP_STREAM chroma = avc;
+        chroma.data   = (BYTE *)aux;
+        chroma.length = (UINT32)auxLen;
+        if (len && auxLen) {
+            avc444.LC = 0;
+            avc444.bitstream[0] = avc;
+            avc444.bitstream[1] = chroma;
+        } else if (len) {
+            avc444.LC = 1;
+            avc444.bitstream[0] = avc;
+        } else {
+            avc444.LC = 2;
+            avc444.bitstream[0] = chroma;
+        }
+        avc444.cbAvc420EncodedBitstream1 =
+            (UINT32)(sizeof(UINT32) + 10u * avc444.bitstream[0].meta.numRegionRects +
+                     avc444.bitstream[0].length);
+        cmd.codecId = v444 == 2 ? RDPGFX_CODECID_AVC444v2 : RDPGFX_CODECID_AVC444;
+        cmd.length  = (UINT32)(len + auxLen);
+        cmd.extra   = &avc444;
+    }
+
     /* StartFrame/EndFrame bracket every surface command: mstsc composites on
      * EndFrame, and frame ids drive its acknowledgements. */
     uint32_t fid = ++ctx->frameId;
     RDPGFX_START_FRAME_PDU startFrame = { .frameId = fid };
     RDPGFX_END_FRAME_PDU   endFrame   = { .frameId = fid };
 
-    peer_bw_begin_if_due(peer, len);
+    peer_bw_begin_if_due(peer, len + auxLen);
     UINT rc = ctx->gfx->SurfaceFrameCommand(ctx->gfx, &cmd, &startFrame, &endFrame);
     if (rc == CHANNEL_RC_OK) rdp_fc_on_send(&ctx->fc, fid, mono_ms());
     if (rc != CHANNEL_RC_OK) {
@@ -2182,12 +2243,42 @@ bool rdp_peer_send_h264_frame(freerdp_peer *peer,
         ok = false;
         goto out;
     }
-    rdp_debug("sent %s frame: monitor %u region=(%u,%u)-(%u,%u) len=%zu",
+    rdp_debug("sent %s frame: monitor %u region=(%u,%u)-(%u,%u) len=%zu%s",
               isKeyFrame ? "key" : "delta", monitorIndex,
-              rect.left, rect.top, rect.right, rect.bottom, len);
+              rect.left, rect.top, rect.right, rect.bottom, len + auxLen,
+              v444 ? " (AVC444)" : "");
 out:
     pthread_mutex_unlock(&ctx->xportLock);
     return ok;
+}
+
+bool rdp_peer_send_h264_frame(freerdp_peer *peer,
+                               uint32_t epoch, uint32_t monitorIndex,
+                               const uint8_t *data, size_t len,
+                               uint32_t width, uint32_t height,
+                               bool isKeyFrame,
+                               uint16_t dirtyX, uint16_t dirtyY,
+                               uint16_t dirtyW, uint16_t dirtyH) {
+    return send_avc_frame(peer, epoch, monitorIndex, data, len, NULL, 0, 0, width, height,
+                          isKeyFrame, dirtyX, dirtyY, dirtyW, dirtyH);
+}
+
+bool rdp_peer_send_avc444_frame(freerdp_peer *peer,
+                                uint32_t epoch, uint32_t monitorIndex,
+                                const uint8_t *main, size_t mainLen,
+                                const uint8_t *aux, size_t auxLen,
+                                uint32_t width, uint32_t height,
+                                bool isKeyFrame,
+                                uint16_t dirtyX, uint16_t dirtyY,
+                                uint16_t dirtyW, uint16_t dirtyH) {
+    if (!peer) return false;
+    RDPPeerContext *ctx = (RDPPeerContext *)peer->context;
+    pthread_mutex_lock(&ctx->xportLock);
+    int v = (ctx->gfxReady && !ctx->gfxSoftware) ? ctx->gfxAvc444 : 0;
+    pthread_mutex_unlock(&ctx->xportLock);
+    if (!v) return false;
+    return send_avc_frame(peer, epoch, monitorIndex, main, mainLen, aux, auxLen, v, width, height,
+                          isKeyFrame, dirtyX, dirtyY, dirtyW, dirtyH);
 }
 
 void rdp_peer_send_default_cursor(freerdp_peer *peer) {

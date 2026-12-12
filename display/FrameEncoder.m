@@ -60,9 +60,26 @@ static inline void unpack_rect(void *refcon, uint16_t *x, uint16_t *y,
 
 - (BOOL)start {
     rdp_verbose("creating VT H.264 session %ux%u @ %u kbps", _w, _h, _bitrateKbps);
-    OSStatus err = VTCompressionSessionCreate(kCFAllocatorDefault,
-        (int32_t)_w, (int32_t)_h, kCMVideoCodecType_H264,
-        NULL, NULL, NULL, vt_callback, (__bridge void *)self, &_session);
+    OSStatus err = -1;
+    if (_longTermReferences) {
+        /* Long-term references exist only in the low-latency rate control mode. */
+        NSDictionary *spec = @{ (id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES };
+        err = VTCompressionSessionCreate(kCFAllocatorDefault,
+            (int32_t)_w, (int32_t)_h, kCMVideoCodecType_H264,
+            (__bridge CFDictionaryRef)spec, NULL, NULL, vt_callback, (__bridge void *)self, &_session);
+        if (err == noErr)
+            err = VTSessionSetProperty(_session, kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue);
+        if (err != noErr) {
+            rdp_info("encoder has no long-term references (%d) — pictures are predicted "
+                     "from the one before", (int)err);
+            if (_session) { VTCompressionSessionInvalidate(_session); CFRelease(_session); _session = NULL; }
+            _longTermReferences = NO;
+        }
+    }
+    if (!_session)
+        err = VTCompressionSessionCreate(kCFAllocatorDefault,
+            (int32_t)_w, (int32_t)_h, kCMVideoCodecType_H264,
+            NULL, NULL, NULL, vt_callback, (__bridge void *)self, &_session);
     if (err != noErr) {
         rdp_error("VTCompressionSessionCreate failed: %d", (int)err);
         return NO;
@@ -77,7 +94,7 @@ static inline void unpack_rect(void *refcon, uint16_t *x, uint16_t *y,
      * bandwidth problem. Removed. */
 
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_ExpectedFrameRate,
-                         (__bridge CFTypeRef)@([ScreenCapture configuredFPS]));
+                         (__bridge CFTypeRef)@([ScreenCapture configuredFPS] * MAX(_picturesPerFrame, 1u)));
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_RealTime,           kCFBooleanTrue);
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_ProfileLevel,
@@ -109,23 +126,42 @@ static inline void unpack_rect(void *refcon, uint16_t *x, uint16_t *y,
         rdp_error("CVPixelBufferCreateWithIOSurface failed: %d", cvErr);
         return;
     }
+    [self encodePixelBuffer:pixbuf dirtyX:dirtyX dirtyY:dirtyY dirtyW:dirtyW dirtyH:dirtyH];
+    CVPixelBufferRelease(pixbuf);
+}
+
+- (void)encodePixelBuffer:(CVPixelBufferRef)pixbuf
+                   dirtyX:(uint16_t)dirtyX dirtyY:(uint16_t)dirtyY
+                   dirtyW:(uint16_t)dirtyW dirtyH:(uint16_t)dirtyH {
+    if (!_session || !pixbuf) return;
     CMTime pts = CMTimeMake(_frameIndex++, 60);
     void *refcon = pack_rect(dirtyX, dirtyY, dirtyW, dirtyH);
 
     /* Force an IDR when requested (e.g. first frame after the GFX channel opens). */
     CFDictionaryRef frameProps = NULL;
+    NSMutableDictionary *props = nil;
     if (_forceNextKeyframe) {
         _forceNextKeyframe = NO;
-        const void *k = kVTEncodeFrameOptionKey_ForceKeyFrame;
-        const void *v = kCFBooleanTrue;
-        frameProps = CFDictionaryCreate(NULL, &k, &v, 1,
-                                        &kCFTypeDictionaryKeyCallBacks,
-                                        &kCFTypeDictionaryValueCallBacks);
+        props = [NSMutableDictionary dictionary];
+        props[(id)kVTEncodeFrameOptionKey_ForceKeyFrame] = @YES;
     }
+    if (_longTermReferences) {
+        /* Keep this picture as a long-term reference, and predict it from the
+         * one the caller named. */
+        if (!props) props = [NSMutableDictionary dictionary];
+        props[(id)kVTEncodeFrameOptionKey_ForceLTRRefresh] = @YES;
+        if (_referenceToken && !props[(id)kVTEncodeFrameOptionKey_ForceKeyFrame])
+            props[(id)kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = @[ _referenceToken ];
+        _referenceToken = nil;
+    }
+    if (props) frameProps = CFBridgingRetain(props);
     VTCompressionSessionEncodeFrame(_session, pixbuf, pts, kCMTimeInvalid,
                                     frameProps, refcon, NULL);
     if (frameProps) CFRelease(frameProps);
-    CVPixelBufferRelease(pixbuf);
+}
+
+- (void)flush {
+    if (_session) VTCompressionSessionCompleteFrames(_session, kCMTimeInvalid);
 }
 
 - (void)setBitrateKbps:(uint32_t)kbps {
@@ -166,6 +202,10 @@ static inline void unpack_rect(void *refcon, uint16_t *x, uint16_t *y,
     if (attachments && CFArrayGetCount(attachments) > 0) {
         CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
         isKey = !CFDictionaryContainsKey(dict, kCMSampleAttachmentKey_NotSync);
+        if (_longTermReferences) {
+            CFNumberRef token = CFDictionaryGetValue(dict, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken);
+            self.outputToken = token ? (__bridge NSNumber *)token : nil;
+        }
     }
 
     /* Reuse the buffer: setLength:0 keeps the allocated capacity, so steady

@@ -9,6 +9,7 @@ A lightweight RDP server daemon for macOS Tahoe and later. Connect to your Mac f
 - **One virtual display per client monitor**, up to 15, arranged like the client's; your physical screens are moved aside or mirrored and put back afterwards
 - **Dynamic resolution and HiDPI** — the session follows the client window's size and scale
 - **Fallbacks for other clients** — RemoteFX progressive for clients that cannot decode H.264; RemoteFX or bitmap updates for clients without the graphics pipeline (Guacamole, older FreeRDP, rdesktop)
+- **AVC444** (full-resolution colour) on request, for clients that can decode it
 - **Frame-acknowledgement flow control and adaptive bitrate**
 
 **Input**

@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -21,10 +22,29 @@ typedef void (^FrameEncoderOutputBlock)(const uint8_t *data, size_t len,
 
 - (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height
                       bitrate:(uint32_t)bitrateKbps;
+/* Long-term references, for AVC444, which feeds two different kinds of picture
+ * alternately through one encoder: each must be predicted from the last picture
+ * of its own kind, not from the one just before it. Set `longTermReferences`
+ * before start (it reads back NO if the encoder cannot do it). Every picture
+ * then comes out with `outputToken`; set `referenceToken` to the token of the
+ * picture the next one should be predicted from (nil = encoder's choice). */
+@property (nonatomic, assign) BOOL longTermReferences;
+@property (nonatomic, strong, nullable) NSNumber *referenceToken;
+@property (nonatomic, strong, nullable) NSNumber *outputToken;
+/* Set before start: pictures per captured frame (2 for AVC444), for the
+ * encoder's rate control. Default 1. */
+@property (nonatomic, assign) uint32_t picturesPerFrame;
 - (BOOL)start;
 - (void)encodeFrame:(IOSurfaceRef)surface
              dirtyX:(uint16_t)dirtyX dirtyY:(uint16_t)dirtyY
              dirtyW:(uint16_t)dirtyW dirtyH:(uint16_t)dirtyH;
+/* Same, for a pixel buffer the caller filled (planar YUV, for AVC444). */
+- (void)encodePixelBuffer:(CVPixelBufferRef)pixbuf
+                   dirtyX:(uint16_t)dirtyX dirtyY:(uint16_t)dirtyY
+                   dirtyW:(uint16_t)dirtyW dirtyH:(uint16_t)dirtyH;
+/* Blocks until every frame handed in so far has come out (outputHandler has
+ * run for it) or been dropped. */
+- (void)flush;
 /* Force the next encoded frame to be an IDR keyframe. Used when the GFX channel
  * becomes ready: any frames encoded before that point were discarded (not sent),
  * so the first frame the client receives must be a self-contained keyframe — a

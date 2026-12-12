@@ -111,11 +111,16 @@ static bool g_noH264;
 /* --legacy: connect without the graphics pipeline (use -gfx among the client
  * args, plus /rfx or /bpp:16 to pick the codec); only the picture is checked. */
 static bool g_legacy;
-static uint64_t g_avcCmds, g_progCmds, g_cmdErrors;
+static uint64_t g_avcCmds, g_avc444Cmds, g_progCmds, g_cmdErrors;
+/* --expect-avc444: the frames must be AVC444 (needs /gfx:AVC444 and a server
+ * told to send it), decode without error and give a picture.
+ * --picture: check the decoded picture at the end and print its mean colour. */
+static bool g_expectAvc444, g_picture;
 static UINT w_cmd(RdpgfxClientContext *c, const RDPGFX_SURFACE_COMMAND *p) {
     g_cmds++;
     if (p->codecId == RDPGFX_CODECID_AVC420 || p->codecId == RDPGFX_CODECID_AVC444 ||
         p->codecId == RDPGFX_CODECID_AVC444v2) g_avcCmds++;
+    if (p->codecId == RDPGFX_CODECID_AVC444 || p->codecId == RDPGFX_CODECID_AVC444v2) g_avc444Cmds++;
     if (p->codecId == RDPGFX_CODECID_CAPROGRESSIVE) g_progCmds++;
     if (g_stallMs && g_cmds == 30) {
         printf("  stall: no acks for %u ms\n", g_stallMs);
@@ -202,7 +207,7 @@ static int check_picture(rdpContext *ctx) {
     rdpGdi *gdi = ctx->gdi;
     if (!gdi || !gdi->primary_buffer || gdi->width <= 0 || gdi->height <= 0)
         return fail("no client framebuffer");
-    uint64_t lit = 0, total = 0;
+    uint64_t lit = 0, total = 0, sumR = 0, sumG = 0, sumB = 0;
     uint32_t first = 0;
     bool varied = false;
     const UINT32 bpp = FreeRDPGetBytesPerPixel(gdi->dstFormat);
@@ -215,11 +220,30 @@ static int check_picture(rdpContext *ctx) {
             if (total++ == 0) first = px;
             else if (px != first) varied = true;
             if (px) lit++;
+            sumR += (px >> 16) & 0xFF; sumG += (px >> 8) & 0xFF; sumB += px & 0xFF;
         }
     }
     printf("  picture: %ux%u, %llu%% of sampled pixels lit, %s\n", (unsigned)gdi->width,
            (unsigned)gdi->height, (unsigned long long)(total ? lit * 100 / total : 0),
            varied ? "varied" : "one flat colour");
+    /* RDP_PROBE_DUMP=file.ppm: the picture at quarter size, to look at. */
+    const char *dump = getenv("RDP_PROBE_DUMP");
+    FILE *f = dump ? fopen(dump, "wb") : NULL;
+    if (f) {
+        fprintf(f, "P6\n%d %d\n255\n", (gdi->width + 3) / 4, (gdi->height + 3) / 4);
+        for (INT32 y = 0; y < gdi->height; y += 4) {
+            const BYTE *row = gdi->primary_buffer + (size_t)y * gdi->stride;
+            for (INT32 x = 0; x < gdi->width; x += 4) {
+                const BYTE *q = row + (size_t)x * bpp;
+                const BYTE rgb[3] = { q[2], q[1], q[0] };
+                fwrite(rgb, 1, 3, f);
+            }
+        }
+        fclose(f);
+    }
+    if (total)
+        printf("  mean colour: R %.1f G %.1f B %.1f\n", (double)sumR / (double)total,
+               (double)sumG / (double)total, (double)sumB / (double)total);
     return (!varied || lit == 0) ? fail("decoded picture is blank") : 0;
 }
 
@@ -238,6 +262,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--expect-netchar") == 0) g_expectNetchar = true;
         else if (strcmp(argv[i], "--expect-heartbeat") == 0) g_expectHeartbeat = true;
         else if (strcmp(argv[i], "--no-h264") == 0) g_noH264 = true;
+        else if (strcmp(argv[i], "--expect-avc444") == 0) g_expectAvc444 = g_picture = true;
+        else if (strcmp(argv[i], "--picture") == 0) g_picture = true;
         else if (strcmp(argv[i], "--legacy") == 0) g_legacy = true;
         else if (strcmp(argv[i], "--rel-mouse") == 0) g_relMouse = true;
         else if (strcmp(argv[i], "--") == 0) { sep = i; break; }
@@ -366,6 +392,15 @@ int main(int argc, char **argv) {
         else if (g_cmdErrors) rc = fail("frames that did not decode");
         if (rc == 0) rc = check_picture(ctx);
     }
+    if (rc == 0 && g_expectAvc444) {
+        printf("  codecs: %llu AVC444 of %llu H.264 frame(s), %llu decode error(s)\n",
+               (unsigned long long)g_avc444Cmds, (unsigned long long)g_avcCmds,
+               (unsigned long long)g_cmdErrors);
+        if (!g_avc444Cmds) rc = fail("no AVC444 frames");
+        else if (g_avc444Cmds != g_avcCmds) rc = fail("AVC420 frames mixed in with AVC444");
+        else if (g_cmdErrors) rc = fail("frames that did not decode");
+    }
+    if (rc == 0 && g_picture && !g_noH264 && !g_legacy) rc = check_picture(ctx);
     if (rc == 0 && g_expectHeartbeat && g_heartbeats < 3)
         rc = fail("fewer than 3 heartbeats from server");
     if (rc == 0 && g_expectNetchar && g_netchars == 0)

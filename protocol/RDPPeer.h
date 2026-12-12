@@ -168,6 +168,9 @@ struct rdp_peer_context {
      * out RemoteFX-progressive encoded from raw pixels instead. Set with
      * gfxReady, under xportLock. */
     bool                 gfxSoftware;
+    /* RDP_GFX_CODEC=avc444 and the client can decode it: 1 = AVC444, 2 =
+     * AVC444v2, 0 = AVC420. Set with gfxReady, under xportLock. */
+    int                  gfxAvc444;
     /* Software encoder state, one per monitor. encLock guards it and is held
      * from encoding to queueing (the encoded bytes live in the context);
      * always taken BEFORE xportLock. progEpoch is the layout a context was
@@ -316,6 +319,25 @@ bool rdp_peer_send_h264_frame(freerdp_peer *peer,
                                bool isKeyFrame,
                                uint16_t dirtyX, uint16_t dirtyY,
                                uint16_t dirtyW, uint16_t dirtyH);
+
+/* AVC444 (MS-RDPEGFX 2.2.4.5/2.2.4.6): the picture with full-resolution colour,
+ * as two pictures of one H.264 stream. `main` is the luma picture, `aux` the
+ * chroma picture that follows it; either may be absent (length 0) when the
+ * encoder dropped it, and the other is then sent alone. `isKeyFrame` means
+ * both are present and the luma picture is an IDR. Otherwise as rdp_peer_send_h264_frame. */
+bool rdp_peer_send_avc444_frame(freerdp_peer *peer,
+                                uint32_t epoch, uint32_t monitorIndex,
+                                const uint8_t *main, size_t mainLen,
+                                const uint8_t *aux, size_t auxLen,
+                                uint32_t width, uint32_t height,
+                                bool isKeyFrame,
+                                uint16_t dirtyX, uint16_t dirtyY,
+                                uint16_t dirtyW, uint16_t dirtyH);
+
+/* Which AVC444 variant frames for this monitor must use: 1 or 2, or 0 for
+ * plain AVC420 (not asked for, not supported by the client, capabilities not
+ * known yet, or a monitor with an odd width or height). Any thread. */
+int rdp_peer_gfx_avc444_version(freerdp_peer *peer, uint32_t monitorIndex);
 
 /* true once the client's graphics capabilities are known AND it cannot decode
  * H.264 (or has no graphics pipeline at all): the session must then hand captured pixels to rdp_peer_send_raw_frame
